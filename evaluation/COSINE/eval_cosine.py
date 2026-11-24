@@ -7,6 +7,7 @@ from importlib.metadata import PackageNotFoundError, version
 import json
 import math
 import os
+import re
 from pathlib import Path
 import subprocess
 
@@ -15,7 +16,8 @@ from qwen_judge import PROMPT_VERSION, aggregate_metrics, build_messages, build_
 
 DEFAULT_MODEL = "/home/linruikang/data/checkpoints/Qwen3-VL-4B-Instruct"
 ARTIFACTS = ("judge.raw.jsonl", "judge.scored.jsonl", "judge.metrics.json")
-ALLOWED_GPUS = {"1", "2", "3"}
+_GPU_UUID = re.compile(r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", re.IGNORECASE)
+_GPU_INDEX = re.compile(r"(?:0|[1-9][0-9]*)")
 
 
 def parse_args():
@@ -50,9 +52,10 @@ def verify_gpu_selection(args):
     """Check physical GPU identity before importing transformers, torch, or vLLM."""
     visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")
     selected = [item.strip() for item in visible.split(",")]
-    if (not visible or len(set(selected)) != len(selected)
-            or any(item not in ALLOWED_GPUS and not item.startswith("GPU-") for item in selected)):
-        raise RuntimeError("Explicitly select physical GPUs 1, 2, 3 or full UUIDs; physical GPU 0 is forbidden")
+    if (not visible.strip() or len({item.lower() for item in selected}) != len(selected)
+            or any(not _GPU_INDEX.fullmatch(item) and not _GPU_UUID.fullmatch(item)
+                   for item in selected)):
+        raise RuntimeError("Explicitly select unique nonnegative physical GPU indices or full UUIDs")
     if len(selected) != args.tensor_parallel_size:
         raise ValueError("--tensor-parallel-size must match the number of selected GPUs")
     try:
@@ -63,27 +66,38 @@ def verify_gpu_selection(args):
         raise RuntimeError("Cannot verify physical GPUs; refusing to initialize the judge") from error
     rows = [tuple(part.strip() for part in line.split(","))
             for line in result.stdout.splitlines() if line.strip()]
-    if (not rows or any(len(row) != 3 for row in rows)
+    if (not rows or any(len(row) != 3 or not row[0].isdecimal()
+                            or str(int(row[0])) != row[0] or not _GPU_UUID.fullmatch(row[1]) for row in rows)
             or len({row[0] for row in rows}) != len(rows)
-            or len({row[1] for row in rows}) != len(rows)):
+            or len({row[1].lower() for row in rows}) != len(rows)):
         raise RuntimeError("Invalid physical GPU identity query result")
     try:
-        pci_order = sorted(rows, key=lambda row: tuple(
-            int(part, 16) for part in row[2].replace(".", ":").split(":")))
+        pci_keys = []
+        for row in rows:
+            parts = row[2].strip().lower().replace(".", ":").split(":")
+            if len(parts) != 4 or any(not re.fullmatch(r"[0-9a-fA-F]+", part) for part in parts):
+                raise ValueError("Invalid PCI bus identity")
+            key = tuple(int(part, 16) for part in parts)
+            if not (0 <= key[0] <= 0xFFFFFFFF and 0 <= key[1] <= 0xFF
+                    and 0 <= key[2] <= 0x1F and 0 <= key[3] <= 7):
+                raise ValueError("Invalid PCI bus identity")
+            pci_keys.append(key)
+        pci_order = sorted(zip(rows, pci_keys), key=lambda item: item[1])
     except ValueError as error:
         raise RuntimeError("Cannot parse GPU PCI bus identities") from error
-    if [row[0] for row in pci_order] != [str(index) for index in range(len(rows))]:
+    if (len(set(pci_keys)) != len(rows)
+            or [row[0] for row, _ in pci_order] != [str(index) for index in range(len(rows))]):
         raise RuntimeError("CUDA PCI order differs from physical NVML indices; refusing to start")
-    allowed = {index: (uuid, pci) for index, uuid, pci in rows if index in ALLOWED_GPUS}
-    by_uuid = {uuid: index for index, (uuid, _) in allowed.items()}
-    indices = [item if item in allowed else by_uuid.get(item) for item in selected]
+    identities = {index: (gpu_uuid, pci) for index, gpu_uuid, pci in rows}
+    by_uuid = {gpu_uuid.lower(): index for index, (gpu_uuid, _) in identities.items()}
+    indices = [item if item.isdecimal() and item in identities else by_uuid.get(item.lower()) for item in selected]
     if None in indices or len(set(indices)) != len(indices):
-        raise RuntimeError("Selected physical GPU is missing, duplicated, or forbidden")
+        raise RuntimeError("Selected physical GPU identity is missing or duplicated")
     os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
     os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(indices)
     os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
-    devices = [{"physical_index": int(index), "uuid": allowed[index][0],
-                "pci_bus_id": allowed[index][1]} for index in indices]
+    devices = [{"physical_index": int(index), "uuid": identities[index][0],
+                "pci_bus_id": identities[index][1]} for index in indices]
     print("Verified physical GPUs: {}".format(devices), flush=True)
     return devices
 

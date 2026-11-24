@@ -10,7 +10,8 @@ import subprocess
 import time
 
 from .artifacts import check_manifest, make_manifest
-from .common import TASKS, fingerprint, read_json, utc_now, write_json_atomic
+from .common import (TASKS, fingerprint, gpu_identity_for_group, gpu_resource_lock_path,
+                     read_json, utc_now, validate_physical_gpu_group, write_json_atomic)
 from .config import resolve_job_config
 from .infer_worker import inspect_predictions, load_samples
 from .records import bind_inputs, load_experiment, load_job, load_stage_run, register_artifact, update_status
@@ -253,25 +254,11 @@ def _environment(group):
 
 
 def _gpu_identity(group, env):
-    # NVML indices must agree with CUDA's PCI order before numeric visibility is used.
+    # Query only identity metadata; preserve the configured physical index and bind its UUID/PCI.
     result = subprocess.run(["nvidia-smi", "--query-gpu=index,uuid,pci.bus_id",
                              "--format=csv,noheader,nounits"],
                             env=env, capture_output=True, text=True, check=True, timeout=15)
-    rows = [tuple(part.strip() for part in line.split(","))
-            for line in result.stdout.splitlines() if line.strip()]
-    if (not rows or any(len(row) != 3 for row in rows)
-            or len({row[0] for row in rows}) != len(rows)
-            or len({row[1] for row in rows}) != len(rows)):
-        raise ValueError("Cannot verify physical GPU identity")
-    pci_order = sorted(rows, key=lambda row: tuple(
-        int(part, 16) for part in row[2].replace(".", ":").split(":")))
-    if [row[0] for row in pci_order] != [str(index) for index in range(len(rows))]:
-        raise ValueError("Physical GPU indices differ from CUDA PCI ordering")
-    identities = {int(index): {"uuid": uuid, "pci_bus_id": pci} for index, uuid, pci in rows}
-    if any(index not in identities for index in group):
-        raise ValueError("An explicitly selected GPU is absent")
-    return {"physical_ids": group, "uuids": [identities[index]["uuid"] for index in group],
-            "pci_bus_ids": [identities[index]["pci_bus_id"] for index in group]}
+    return gpu_identity_for_group(group, result.stdout)
 
 
 def build_infer_command(config, request_path):
@@ -376,10 +363,9 @@ def execute_infer_job(job_dir, *, gpu_group_index=0, input_manifests=None):
         if type(gpu_group_index) is not int or not 0 <= gpu_group_index < len(groups):
             raise ValueError("gpu_group_index must select one frozen infer.run.gpu_groups entry")
         group = groups[gpu_group_index]
-        if (not group or len(group) != config["infer"]["params"]["tensor_parallel_size"]
-                or any(type(index) is not int or index not in (1, 2, 3) for index in group)
-                or len(set(group)) != len(group)):
-            raise ValueError("Assign unique physical GPUs 1, 2, 3 matching tensor_parallel_size")
+        group = validate_physical_gpu_group(group)
+        if len(group) != config["infer"]["params"]["tensor_parallel_size"]:
+            raise ValueError("Configured physical GPU group size must match tensor_parallel_size")
         output = Path(job["output_dir"])
         expected = Path(config["experiment"]["infer_root"]) / job["experiment_id"] / job["run_id"] / job["job_id"]
         if output != expected or output.exists() or output.is_symlink():
@@ -407,8 +393,7 @@ def execute_infer_job(job_dir, *, gpu_group_index=0, input_manifests=None):
                 capacity = parent_snapshot["config"]["infer"]["run"]["max_parallel_jobs"]
                 execution["stage_slot"] = stack.enter_context(_stage_slot(run_dir, capacity))
                 for physical in sorted(group):
-                    stack.enter_context(_exclusive(Path("/tmp/qwen3vl-lora-tune-locks") /
-                                        "physical-{}.lock".format(physical), blocking=True))
+                    stack.enter_context(_exclusive(gpu_resource_lock_path(physical), blocking=True))
                 job, inputs = _inputs(job_dir, job, snapshot, input_manifests, experiment_dir)
                 for path in [Path(value["path"]) for value in inputs.values()] + [
                         Path(config["experiment"]["dataset_root"]).resolve(strict=True), job_dir]:

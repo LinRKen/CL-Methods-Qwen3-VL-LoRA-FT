@@ -7,7 +7,7 @@ From qwen-vl-finetune, for example:
 
 Use --adapter-path for a language-model LoRA adapter, and --batch-size to
 control the number of requests prepared and submitted together (default: 4).
-Physical GPU 0 is forbidden. Selected GPU identities and PCI ordering are verified
+Explicitly selected GPU identities and PCI ordering are verified
 before vLLM imports or workers start. This entry point requires vLLM >= 0.11.0.
 """
 
@@ -18,6 +18,7 @@ from functools import partial
 import json
 import math
 import os
+import re
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -31,7 +32,8 @@ from qwenvl.data import data_list
 from qwenvl.data.data_processor import _build_messages
 
 
-ALLOWED_PHYSICAL_GPUS = {"1", "2", "3"}
+_GPU_UUID = re.compile(r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", re.IGNORECASE)
+_GPU_INDEX = re.compile(r"(?:0|[1-9][0-9]*)")
 
 
 def parse_args() -> argparse.Namespace:
@@ -70,9 +72,10 @@ def validate_runtime(args: argparse.Namespace) -> None:
 
     visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")
     selected = [item.strip() for item in visible.split(",")]
-    if (not visible or len(set(selected)) != len(selected)
-            or any(item not in ALLOWED_PHYSICAL_GPUS and not item.startswith("GPU-") for item in selected)):
-        raise RuntimeError("Set CUDA_VISIBLE_DEVICES to unique physical GPUs 1,2,3 or their full UUIDs; physical GPU 0 is forbidden")
+    if (not visible.strip() or len({item.lower() for item in selected}) != len(selected)
+            or any(not _GPU_INDEX.fullmatch(item) and not _GPU_UUID.fullmatch(item)
+                   for item in selected)):
+        raise RuntimeError("Set CUDA_VISIBLE_DEVICES explicitly to unique nonnegative physical GPU indices or full UUIDs")
     if args.tensor_parallel_size != len(selected):
         raise ValueError("--tensor-parallel-size must match the number of explicitly selected GPUs")
 
@@ -86,24 +89,41 @@ def validate_runtime(args: argparse.Namespace) -> None:
         raise RuntimeError("Cannot verify physical GPU identities; refusing to start vLLM") from error
     rows = [tuple(part.strip() for part in line.split(","))
             for line in result.stdout.splitlines() if line.strip()]
-    if any(len(row) != 3 for row in rows):
-        raise RuntimeError("Cannot verify GPU PCI ordering")
-    identities = {index: uuid for index, uuid, _ in rows}
-    # vLLM 0.11.x requires numeric visible devices for its NVML lookup.
-    # Numeric CUDA ordinals with PCI_BUS_ID must agree with physical NVML indices.
-    pci_order = sorted(rows, key=lambda row: tuple(
-        int(part, 16) for part in row[2].replace(".", ":").split(":")))
-    if [row[0] for row in pci_order] != [str(i) for i in range(len(rows))]:
+    if (not rows or any(len(row) != 3 or not row[0].isdecimal()
+                            or str(int(row[0])) != row[0] or not _GPU_UUID.fullmatch(row[1]) for row in rows)
+            or len({row[0] for row in rows}) != len(rows)
+            or len({row[1].lower() for row in rows}) != len(rows)):
+        raise RuntimeError("Invalid physical GPU identity query result")
+    # vLLM 0.11.x uses numeric visible devices for its NVML lookup.
+    # Verify that CUDA PCI order agrees with the configured physical indices.
+    try:
+        pci_keys = []
+        for row in rows:
+            parts = row[2].strip().lower().replace(".", ":").split(":")
+            if len(parts) != 4 or any(not re.fullmatch(r"[0-9a-fA-F]+", part) for part in parts):
+                raise ValueError("Invalid PCI bus identity")
+            key = tuple(int(part, 16) for part in parts)
+            if not (0 <= key[0] <= 0xFFFFFFFF and 0 <= key[1] <= 0xFF
+                    and 0 <= key[2] <= 0x1F and 0 <= key[3] <= 7):
+                raise ValueError("Invalid PCI bus identity")
+            pci_keys.append(key)
+        pci_order = sorted(zip(rows, pci_keys), key=lambda item: item[1])
+    except ValueError as error:
+        raise RuntimeError("Cannot parse GPU PCI bus identities") from error
+    if (len(set(pci_keys)) != len(rows)
+            or [row[0] for row, _ in pci_order] != [str(index) for index in range(len(rows))]):
         raise RuntimeError("CUDA PCI order differs from physical GPU indices; refusing to start")
-    allowed = {index: uuid for index, uuid in identities.items() if index in ALLOWED_PHYSICAL_GPUS}
-    uuids = [allowed.get(item, item) for item in selected]
-    if (any(uuid not in allowed.values() for uuid in uuids) or len(set(uuids)) != len(uuids)):
-        raise RuntimeError("Selected GPU identity is missing, duplicated or forbidden")
-    indices = [{uuid: index for index, uuid in allowed.items()}[uuid] for uuid in uuids]
+    identities = {index: (gpu_uuid, pci) for index, gpu_uuid, pci in rows}
+    by_uuid = {gpu_uuid.lower(): index for index, (gpu_uuid, _) in identities.items()}
+    indices = [item if item.isdecimal() and item in identities else by_uuid.get(item.lower()) for item in selected]
+    if None in indices or len(set(indices)) != len(indices):
+        raise RuntimeError("Selected physical GPU identity is missing or duplicated")
     os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
     os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(indices)
     os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
-    print(f"Verified physical GPUs: {dict(zip(indices, uuids))}", flush=True)
+    devices = [{"physical_index": int(index), "uuid": identities[index][0],
+                "pci_bus_id": identities[index][1]} for index in indices]
+    print(f"Verified physical GPUs: {devices}", flush=True)
 
 
 def load_cosine_samples(dataset_name: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:

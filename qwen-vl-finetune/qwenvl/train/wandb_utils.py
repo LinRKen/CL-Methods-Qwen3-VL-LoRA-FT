@@ -5,48 +5,69 @@ import json
 import os
 import re
 import sys
+from typing import Tuple
 
 
-_ALLOWED_PHYSICAL_GPUS = {1, 2, 3}
-_GPU_UUID = re.compile(r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+_GPU_UUID = re.compile(r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", re.IGNORECASE)
+_GPU_INDEX = re.compile(r"(?:0|[1-9][0-9]*)")
+
+
+def _pci_bus_key(value):
+    parts = str(value).strip().lower().replace(".", ":").split(":")
+    if len(parts) != 4 or any(not re.fullmatch(r"[0-9a-fA-F]+", part) for part in parts):
+        raise ValueError("Invalid NVML PCI bus identity")
+    try:
+        domain, bus, device, function = (int(part, 16) for part in parts)
+    except ValueError as error:
+        raise ValueError("Invalid NVML PCI bus identity") from error
+    if not (0 <= domain <= 0xFFFFFFFF and 0 <= bus <= 0xFF and 0 <= device <= 0x1F and 0 <= function <= 7):
+        raise ValueError("Invalid NVML PCI bus identity")
+    return domain, bus, device, function
+
+
+def _pci_bus_id(pynvml, handle):
+    info = pynvml.nvmlDeviceGetPciInfo(handle)
+    value = getattr(info, "busId", None)
+    if value is None:
+        value = getattr(info, "busIdLegacy", None)
+    if isinstance(value, bytes):
+        value = value.decode("ascii")
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("NVML returned no PCI bus identity")
+    value = value.strip()
+    _pci_bus_key(value)
+    return value
 
 
 @dataclass(frozen=True)
 class TrainingGPUSelection:
-    physical_ids: tuple[int, ...]
-    uuids: tuple[str, ...]
+    physical_ids: Tuple[int, ...]
+    uuids: Tuple[str, ...]
+    pci_bus_ids: Tuple[str, ...]
 
 
 def prepare_training_gpu_selection() -> TrainingGPUSelection:
-    """Resolve only selected GPU identities through NVML, before CUDA imports.
+    """Resolve only selected physical IDs/UUIDs through NVML before CUDA imports.
 
-    CUDA_VISIBLE_DEVICES accepts physical indices 1-3 or full GPU UUIDs.
-    Never enumerate the machine or fall back to another device. NVML queries
-    device identity without creating a CUDA context and avoids the nvidia-smi
-    device-selection path on hosts with unrelated device errors.
+    Physical indices are resolved to UUIDs before CUDA imports so logical CUDA
+    ordinals cannot be mistaken for the user's physical GPU indices.
     """
     visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")
     selected = [item.strip() for item in visible.split(",")]
     if not visible.strip() or any(not item for item in selected):
-        raise RuntimeError(
-            "Set CUDA_VISIBLE_DEVICES explicitly to physical GPUs 1, 2, 3 or "
-            "their full UUIDs before launching training; physical GPU 0 is forbidden."
-        )
-    if len(set(selected)) != len(selected) or any(
-        item not in {"1", "2", "3"} and not _GPU_UUID.fullmatch(item)
-        for item in selected
-    ):
-        raise RuntimeError(
-            "CUDA_VISIBLE_DEVICES must contain unique physical GPU IDs 1, 2, 3 "
-            "or full GPU UUIDs; physical GPU 0 is forbidden."
-        )
+        raise RuntimeError("Set CUDA_VISIBLE_DEVICES explicitly to physical GPU indices or full GPU UUIDs.")
+    if any(not _GPU_INDEX.fullmatch(item) and not _GPU_UUID.fullmatch(item) for item in selected):
+        raise RuntimeError("CUDA_VISIBLE_DEVICES must contain physical indices or full GPU UUIDs.")
+    normalized = [item.lower() if item.startswith("GPU-") else item for item in selected]
+    if len(set(normalized)) != len(normalized):
+        raise RuntimeError("CUDA_VISIBLE_DEVICES contains duplicate GPU identities.")
 
     try:
         import pynvml
     except ImportError as error:
         raise RuntimeError("Training GPU identity checks require nvidia-ml-py.") from error
 
-    physical_ids, uuids = [], []
+    physical_ids, uuids, pci_bus_ids = [], [], []
     initialized = False
     try:
         pynvml.nvmlInit()
@@ -55,31 +76,36 @@ def prepare_training_gpu_selection() -> TrainingGPUSelection:
             handle = (pynvml.nvmlDeviceGetHandleByIndex(int(item)) if item.isdecimal()
                       else pynvml.nvmlDeviceGetHandleByUUID(item))
             index = int(pynvml.nvmlDeviceGetIndex(handle))
-            if index not in _ALLOWED_PHYSICAL_GPUS:
-                raise ValueError("Forbidden physical GPU identity: {}".format(index))
             value = pynvml.nvmlDeviceGetUUID(handle)
             gpu_uuid = value.decode("ascii") if isinstance(value, bytes) else value
-            if not isinstance(gpu_uuid, str) or not _GPU_UUID.fullmatch(gpu_uuid):
-                raise ValueError("Invalid GPU UUID response")
-            if (item.isdecimal() and index != int(item)) or (
-                not item.isdecimal() and gpu_uuid.lower() != item.lower()
-            ):
+            pci_bus_id = _pci_bus_id(pynvml, handle)
+            if (index < 0 or not isinstance(gpu_uuid, str) or not _GPU_UUID.fullmatch(gpu_uuid)
+                    or (item.isdecimal() and index != int(item))
+                    or (not item.isdecimal() and gpu_uuid.lower() != item.lower())):
                 raise ValueError("NVML identity disagrees with the requested GPU")
+            # Verify that the UUID resolves back to the same physical index and PCI device.
+            uuid_handle = pynvml.nvmlDeviceGetHandleByUUID(gpu_uuid)
+            if (int(pynvml.nvmlDeviceGetIndex(uuid_handle)) != index
+                    or _pci_bus_key(_pci_bus_id(pynvml, uuid_handle)) != _pci_bus_key(pci_bus_id)):
+                raise ValueError("NVML index, UUID and PCI identities disagree")
             physical_ids.append(index)
             uuids.append(gpu_uuid)
-    except (pynvml.NVMLError, OSError, ValueError) as error:
+            pci_bus_ids.append(pci_bus_id)
+    except (pynvml.NVMLError, OSError, ValueError, UnicodeError) as error:
         raise RuntimeError(
-            "Cannot resolve allowed training GPU identities through NVML; "
+            "Cannot resolve explicitly selected physical GPU index/UUID/PCI identities through NVML; "
             "refusing to initialize CUDA or fall back to other GPUs."
         ) from error
     finally:
         if initialized:
             pynvml.nvmlShutdown()
 
-    if len(set(physical_ids)) != len(physical_ids) or len(set(uuids)) != len(uuids):
-        raise RuntimeError("Training GPU selection contains duplicate physical devices.")
+    if (len(set(physical_ids)) != len(physical_ids)
+            or len({value.lower() for value in uuids}) != len(uuids)
+            or len({_pci_bus_key(value) for value in pci_bus_ids}) != len(pci_bus_ids)):
+        raise RuntimeError("Training GPU selection resolves to duplicate physical devices.")
     os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(uuids)
-    return TrainingGPUSelection(physical_ids=tuple(physical_ids), uuids=tuple(uuids))
+    return TrainingGPUSelection(tuple(physical_ids), tuple(uuids), tuple(pci_bus_ids))
 
 
 def configure_wandb_gpu_monitoring(training_args, selection: TrainingGPUSelection) -> None:
@@ -98,9 +124,12 @@ def configure_wandb_gpu_monitoring(training_args, selection: TrainingGPUSelectio
             or len(selection.physical_ids) != len(selection.uuids)
             or len(set(selection.physical_ids)) != len(selection.physical_ids)
             or len(set(selection.uuids)) != len(selection.uuids)
-            or any(index not in _ALLOWED_PHYSICAL_GPUS for index in selection.physical_ids)
+            or len(selection.pci_bus_ids) != len(selection.physical_ids)
+            or any(type(index) is not int or index < 0 for index in selection.physical_ids)
             or any(not _GPU_UUID.fullmatch(value) for value in selection.uuids)):
-        raise RuntimeError("Monitoring requires a nonempty, unique, allowed training GPU selection.")
+        raise RuntimeError("Monitoring requires a nonempty, unique physical GPU index/UUID/PCI selection.")
+    if len({_pci_bus_key(value) for value in selection.pci_bus_ids}) != len(selection.pci_bus_ids):
+        raise RuntimeError("Monitoring GPU PCI identities must be unique.")
     if os.environ.get("CUDA_VISIBLE_DEVICES") != ",".join(selection.uuids):
         raise RuntimeError("CUDA_VISIBLE_DEVICES changed after training GPU identities were resolved.")
     wandb_module = sys.modules.get("wandb")

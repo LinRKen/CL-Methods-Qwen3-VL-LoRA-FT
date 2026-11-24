@@ -15,7 +15,8 @@ import time
 import traceback
 
 from .artifacts import ManifestVerificationCache, check_manifest, make_manifest
-from .common import TASKS, fingerprint, read_json, require_id, sha256_file, utc_now, write_json_atomic
+from .common import (TASKS, fingerprint, read_json, require_id, sha256_file, utc_now,
+                     validate_physical_gpu_groups, write_json_atomic)
 from .config import resolve_job_config
 from .eval_executor import _inputs, _make_request, _planned_job, build_eval_command
 from .eval_worker import inspect_evaluation, pair_id
@@ -31,11 +32,13 @@ else:
 
 def _resources(config):
     resources = []
-    for index, group in enumerate(config["eval"]["run"]["gpu_groups"]):
-        if (not group or len(group) != config["eval"]["params"]["tensor_parallel_size"]
-                or any(type(gpu) is not int or gpu not in (1, 2, 3) for gpu in group)
-                or len(set(group)) != len(group)):
-            raise ValueError("Eval groups must use unique physical GPUs 1-3 matching tensor_parallel_size")
+    try:
+        groups = validate_physical_gpu_groups(config["eval"]["run"]["gpu_groups"])
+    except ValueError as error:
+        raise ValueError("Eval has invalid physical GPU groups: {}".format(error)) from error
+    for index, group in enumerate(groups):
+        if len(group) != config["eval"]["params"]["tensor_parallel_size"]:
+            raise ValueError("Each eval GPU group size must match tensor_parallel_size")
         resources.append({"group_index": index, "physical_gpu_ids": list(group)})
     if not resources:
         raise ValueError("Eval requires at least one configured GPU group")

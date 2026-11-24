@@ -6,7 +6,8 @@ import warnings
 
 from transformers.integrations import WandbCallback
 
-from qwenvl.train.wandb_utils import TrainingGPUSelection, configure_wandb_gpu_monitoring
+from qwenvl.train.wandb_utils import (TrainingGPUSelection, _pci_bus_key, _pci_bus_id,
+                                       configure_wandb_gpu_monitoring)
 
 
 class SwanLabWandbCallback(WandbCallback):
@@ -33,15 +34,21 @@ class SwanLabWandbCallback(WandbCallback):
         try:
             pynvml.nvmlInit()
             initialized = True
-            for index, gpu_uuid in zip(self.selection.physical_ids, self.selection.uuids):
+            for index, gpu_uuid, expected_pci in zip(
+                    self.selection.physical_ids, self.selection.uuids, self.selection.pci_bus_ids):
                 try:
                     handle = pynvml.nvmlDeviceGetHandleByUUID(gpu_uuid)
                     actual_index = int(pynvml.nvmlDeviceGetIndex(handle))
                 except pynvml.NVMLError as error:
                     self._warn_once(f"gpu/{index}/identity", error)
                     continue
-                if actual_index != index or actual_index not in {1, 2, 3}:
-                    raise RuntimeError("Monitoring GPU identity differs from the allowed training selection.")
+                actual_uuid = pynvml.nvmlDeviceGetUUID(handle)
+                if isinstance(actual_uuid, bytes):
+                    actual_uuid = actual_uuid.decode("ascii")
+                actual_pci = _pci_bus_id(pynvml, handle)
+                if (actual_index != index or actual_uuid.lower() != gpu_uuid.lower()
+                        or _pci_bus_key(actual_pci) != _pci_bus_key(expected_pci)):
+                    raise RuntimeError("Monitoring GPU identity differs from the selected index/UUID/PCI identity.")
                 prefix = f"gpu/{index}/"
                 try:
                     memory = pynvml.nvmlDeviceGetMemoryInfo(handle)
@@ -86,7 +93,7 @@ def configure_swanlab_monitoring(training_args, selection: TrainingGPUSelection)
 
     Legacy YAML report_to/project/mode fields remain compatible. Only global
     rank zero initializes SwanLab; native hardware probes in both SDKs are
-    disabled to avoid enumerating physical GPU 0 or unrelated devices.
+    disabled so metrics are collected only for the explicitly selected devices.
     """
     report_to = training_args.report_to or []
     if isinstance(report_to, str):

@@ -32,7 +32,7 @@
 
 每个训练 payload 的 `logs/swanlab/` 保存 SwanLab 日志，`logs/wandb/` 保存 W&B 离线兼容文件，训练 stdout/stderr 仍在 `logs/train.log`。目录位于 `checkpoints_root/<experiment-id>/<tune-run-id>/<job-id>/` 下。`execution.json` 记录监控模式、日志路径和禁用原生探针的环境参数，不记录 API key 或登录凭据。直接运行旧训练入口时，可以用 `SWANLAB_MODE`、`SWANLAB_LOG_DIR` 指定模式和日志路径；pipeline 使用冻结 YAML 覆盖这些值。
 
-设备身份通过 NVML 按选定的物理编号或 UUID 解析，在导入 CUDA 前完成，并在 worker 再次核对。禁止物理 GPU 0，不枚举全部设备，不回退到其他卡。为避免 SwanLab 0.10.3 原生硬件探针枚举整机显卡，两套 SDK 的原生硬件采集均关闭；相应的自动 CPU/整机硬件图表也不再采集。
+设备身份按配置显式选择物理编号或 UUID，通过 NVML 在导入 CUDA 前解析，并在 worker 再次核对；代码不内置 GPU 白名单或特定编号禁用规则，不回退到其他卡。为避免 SwanLab 0.10.3 原生硬件探针枚举整机显卡，两套 SDK 的原生硬件采集均关闭；相应的自动 CPU/整机硬件图表也不再采集。
 
 自定义回调仅在主进程采集训练卡的显存占用/总量、GPU 利用率、功耗和温度，指标前缀为 `train/gpu/<物理编号>/`。显存单位为 MiB、功耗为 W、温度为 °C；显存和利用率是选定整卡的瞬时值，包含共享该卡的其他进程，不代表训练进程独占量或连续峰值。不支持的传感器只告警一次并跳过该指标，设备身份不符则报错；不会为补齐指标查询其他卡。
 
@@ -84,7 +84,7 @@ infer:
 
 `tune.params.model_max_length` 默认值为 8192，但当前 flatten 训练数据路径没有实现截断；该值不会把超长样本裁剪到 8192 token。
 
-run.gpu_groups 只能显式使用物理 GPU 1–3，各组不得重叠；物理 GPU 0 禁止使用。该配置约束不替代后续执行器对实际设备身份的检查。
+run.gpu_groups 显式填写主机上的物理 GPU 编号，各组不得重复或重叠；编号范围由主机设备决定，计划阶段不硬编码白名单。执行器仍会核验实际编号、UUID 和 PCI 身份。需要使用物理 6、7 时，可将对应阶段的 gpu_groups 设为 [[6, 7]]，并将该阶段 tensor_parallel_size 设为 2。
 
 ## 运行层级与计划
 
@@ -173,7 +173,7 @@ python scripts/experiments/run_tune_job.py \
 
 低级单 job 入口仍通过 `--resume-training-state` 接收显式 checkpoint manifest；它不会自行选择 checkpoint 或重试终态 job。
 
-base、processor 和 annotation manifest 按冻结的 input_specs 自动生成并校验；内部 adapter/checkpoint 必须显式指定。每个 job 使用冻结 GPU 分组的零起始索引，设备在启动 torchrun 前解析为获准物理 GPU 的 UUID；物理 GPU 0 会被拒绝，SwanLab 回调只采集同一物理设备组。GPU、端口及高级 tune run 的并行槽位使用文件锁协调；端口为 `master_port + gpu_group_index`。job 同步执行并将 stdout/stderr 写入 `logs/train.log`。
+base、processor 和 annotation manifest 按冻结的 input_specs 自动生成并校验；内部 adapter/checkpoint 必须显式指定。每个 job 使用冻结 GPU 分组的零起始索引，设备在启动 torchrun 前解析为本次配置所选物理 GPU 的 UUID，SwanLab 回调只采集同一物理设备组。GPU、端口及高级 tune run 的并行槽位使用文件锁协调；端口为 `master_port + gpu_group_index`。job 同步执行并将 stdout/stderr 写入 `logs/train.log`。
 
 每个训练 job 的 payload 路径为 `<checkpoints_root>/<experiment_id>/<run_id>/<job_id>/`，包含 `checkpoints/`、`adapter/`、`logs/` 和执行收据 `execution.json`。
 
@@ -203,7 +203,7 @@ Zero-shot 使用其 infer-base job 目录，不传 adapter。--input ROLE=/绝�
 
 worker 先预检该 job 全部 task，合并所需媒体数量上限，再创建一次 vLLM engine 和至多一个 LoRA request。按冻结的 tasks 顺序复用同一 engine 完成全部数据；每个 task 内按 batch_size 批量生成。多个 adapter 是多个独立低级 job，可由高级 run_infer.py 自动派发。完成后关闭引擎并清理临时模型视图。
 
---gpu-group-index 选择冻结 infer.run.gpu_groups 的零起始索引；组内卡数必须等于 tensor_parallel_size。只接受物理 1、2、3，启动 CUDA 前核对 NVML UUID 和 PCI 顺序，并在 worker 再核对设备身份。推理进程使用冻结的 infer.run.python，执行时该 Python 环境需具有既有 Qwen3-VL/vLLM 推理依赖。GPU 文件锁与 tune 共用，阶段槽位按父高级 infer run 的 max_parallel_jobs 限制；低级入口不承担整个高级 run 的 fail_fast 调度。
+--gpu-group-index 选择冻结 infer.run.gpu_groups 的零起始索引；组内卡数必须等于 tensor_parallel_size。按冻结配置接受物理 GPU 编号或完整 UUID，启动 CUDA 前核对 NVML UUID 和 PCI 顺序，并在 worker 再核对设备身份。推理进程使用冻结的 infer.run.python，执行时该 Python 环境需具有既有 Qwen3-VL/vLLM 推理依赖。GPU 文件锁与 tune 共用，阶段槽位按父高级 infer run 的 max_parallel_jobs 限制；低级入口不承担整个高级 run 的 fail_fast 调度。
 
 输出结构如下，根目录为 <infer_root>/<experiment_id>/<run_id>/<job_id>/：
 
@@ -236,7 +236,7 @@ run_eval_job.py 执行已经 prepare 的单个 eval-judge-all 冻结 job。该 j
 
 worker 先对全部预测与精确 GT 做全量条数、顺序、ID、元信息和 prompt 预检，再创建共享 judge engine。不重新生成答案，不读媒体，不按样本数隐式截取，不增加基于正则的答案匹配。沿用 evaluation/COSINE 的既有 prompt 与计分：MCQ/OPEN 交由 Qwen 语义判断；MRA 由 Qwen 抽取数值后计算既有相对准确率；invalid 和解析失败计 0 且保留在分母。超长 judge prompt 按既有行为报错，不静默截断。
 
-模型与运行参数读取该 job 的冻结 eval.params/run：batch_size、dtype、tensor_parallel_size、gpu_memory_utilization、max_model_len、max_new_tokens、repair_attempts、seed 和 python，不重新读取后来修改的 YAML。--gpu-group-index 为冻结 eval.run.gpu_groups 的零起始索引，组内卡数须等于 tensor_parallel_size；只允许物理 GPU 1–3，复用 tune/infer 的物理设备锁和 eval 父 run 的槽位锁，启动前及 worker 内分别核对实际设备身份。
+模型与运行参数读取该 job 的冻结 eval.params/run：batch_size、dtype、tensor_parallel_size、gpu_memory_utilization、max_model_len、max_new_tokens、repair_attempts、seed 和 python，不重新读取后来修改的 YAML。--gpu-group-index 为冻结 eval.run.gpu_groups 的零起始索引，组内卡数须等于 tensor_parallel_size；按冻结配置使用显式物理 GPU，复用 tune/infer 的物理设备锁和 eval 父 run 的槽位锁，启动前及 worker 内分别核对实际设备身份。
 
 输出根目录为 <eval_root>/<experiment_id>/<eval-run-id>/eval-judge-all/：
 
@@ -268,7 +268,7 @@ evaluation_result.json
 非 Zero-shot 要求同一 experiment 唯一登记的 tune run 已成功，并按每个 infer job 的 requires、adapter_ref 和 slot 精确查找成功 producer 的 final adapter manifest；自动传给低级入口。不会搜索最新 checkpoint、跨实验取权重或把其他 adapter 当成替代品。Zero-shot 不绑定 adapter。
 
 - 高级 run 的 infer.run.max_parallel_jobs 和 fail_fast 控制整个 run 的并发与失败策略。每个 job 的 infer.params、infer.run.python 和 gpu_groups 使用自身冻结有效配置；高级入口不覆写局部设置。调整 YAML 后需重新 prepare 实验，已有 run 始终读取原快照。
-- 调度器按各 job 的有效 GPU 组和 tensor_parallel_size 选择本 run 内空闲的物理设备，不重叠派发；仅允许物理 GPU 1–3。低级执行器继续持有与 tune 共用的 GPU 锁及本 infer run 的槽位锁，启动 worker 前核对设备身份。max_parallel_jobs 为 1 或只有一组设备时顺序执行；多个独立组可并行处理不同 adapter。CL 的推理不要求串行继承，六个已完成 adapter 可独立推理。
+- 调度器按各 job 的有效 GPU 组和 tensor_parallel_size 选择本 run 内空闲的物理设备，不重叠派发；按冻结配置使用显式物理 GPU。低级执行器继续持有与 tune 共用的 GPU 锁及本 infer run 的槽位锁，启动 worker 前核对设备身份。max_parallel_jobs 为 1 或只有一组设备时顺序执行；多个独立组可并行处理不同 adapter。CL 的推理不要求串行继承，六个已完成 adapter 可独立推理。
 - fail_fast 为 true 时，发现失败即停止派发，请求其他活动低级入口清理退出，未启动 job 标为 cancelled；为 false 时继续其他独立 job，最终有任何失败则高级 run 失败。若低级退出但清理收据缺失/损坏、cleanup_completed 未确认或记录清理错误，则不论 fail_fast 都停止整个 run，保留证据，避免复用清理未确认的设备。
 - SIGINT/SIGTERM 停止派发并等待低级入口关闭其 worker 和临时模型视图；保留已成功预测及失败证据，整体记为 cancelled。高级层不强杀仍在清理的低级进程。
 
@@ -290,7 +290,7 @@ evaluation_result.json
 
 一个高级 eval run 只有一个 eval-judge-all job。全部 prediction manifests 通过重复的 --input 参数一次传给 run_eval_job.py；低级执行器只加载一次 Qwen/vLLM judge，按 batch 完成全部评测。高级进程不加载模型，不改变既有 COSINE prompt 与计分规则。Zero-shot、Multitask、Singletask 各 6 对，CL 36 对，两种 Transfer 各 30 对。
 
-运行参数来自 job 的冻结 eval.params/run。唯一 judge job 固定选择其 eval.run.gpu_groups 的第一组，低级执行器等待与 tune/infer 共用的设备锁和 eval 槽位锁；只允许物理 GPU 1–3，不查询设备负载，不自动换卡。max_parallel_jobs 与 fail_fast 继续记录，但不会把唯一 job 拆成多个 judge 或多次加载模型。
+运行参数来自 job 的冻结 eval.params/run。唯一 judge job 固定选择其 eval.run.gpu_groups 的第一组，低级执行器等待与 tune/infer 共用的设备锁和 eval 槽位锁；按冻结配置使用显式物理 GPU，不查询设备负载，不自动换卡。max_parallel_jobs 与 fail_fast 继续记录，但不会把唯一 job 拆成多个 judge 或多次加载模型。
 
 可接管 planned/running 高级 run 中未执行的 planned job 或已经成功的 succeeded job。成功 job 必须通过完整输入、执行请求、清理收据、逐对 raw/scored/metrics、整体指标及登记 manifest 的只读复核，才直接汇总并跳过模型启动。running、failed/cancelled job，或已有 inputs、收据、请求或输出的 planned job 会被拒绝；不自动重试、不续写、不覆盖已有评测。不要同时通过低级入口启动同一 run 的 job。
 
@@ -344,7 +344,7 @@ SIGINT/SIGTERM 请求低级入口清理其 worker 并等待退出；高级层不
 
 - 高级 run 的 `tune.run.max_parallel_jobs` 限制并发低级进程数；`tune.run.fail_fast` 决定失败策略。这两个调度参数以高级 run 的冻结值为准，job 局部覆盖不改变整个 run 的策略。
 - 每个 job 使用自身合并后的 `tune.params`，以及 `tune.run.python`、`gpu_groups`、`master_addr`、`master_port` 和 SwanLab 兼容监控设置；高级 CLI 覆盖继续按原配置优先级生效。
-- 调度器从各 job 的有效 `gpu_groups` 选择空闲组，按物理 GPU 集与 `master_addr`/`master_port + group_index` 避免本 run 内的资源冲突；低级执行器继续持有 GPU、端口和阶段槽位锁。job 局部 GPU 分组不同时也按实际设备处理。物理 GPU 0 始终禁止，训练与 SwanLab GPU 指标使用同一分组。
+- 调度器从各 job 的有效 `gpu_groups` 选择空闲组，按物理 GPU 集与 `master_addr`/`master_port + group_index` 避免本 run 内的资源冲突；低级执行器继续持有 GPU、端口和阶段槽位锁。job 局部 GPU 分组不同时也按实际设备处理。训练与 SwanLab GPU 指标使用同一显式分组。
 - `max_parallel_jobs: 1` 或只有一组 GPU 时依次训练。独立任务或 Transfer 分支配置多组独立 GPU 并提高并发上限后可并行；CL 的任务依赖仍强制六阶段串行。单组可含多张 GPU，由低级执行器使用 torchrun。
 - `fail_fast: true` 在发现首个失败后停止派发，并请求其他活动低级进程退出、等待其关闭训练进程及登记已完整写出的 checkpoint；未启动任务标为 cancelled。`false` 继续其他独立任务，最后仍将有失败的高级 run 标为 failed；CL 后续阶段依赖前一阶段，Transfer 第二轮依赖各自的第一轮来源，即使关闭 fail_fast，依赖失败或 adapter 审计失败后也会取消受影响的后续任务。如果低级进程已经退出而 job 仍为 running，或其执行收据记录清理失败，调度器停止整个 run，保留失败证据供检查残留训练进程，不继续复用该设备。
 - SIGINT/SIGTERM 同样停止派发、请求低级清理并等待退出，保留已有成功产物与证据，整体记为 cancelled。高级层不强杀仍在清理或保存 checkpoint 的低级进程。

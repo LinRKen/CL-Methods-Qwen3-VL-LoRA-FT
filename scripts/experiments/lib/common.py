@@ -16,6 +16,125 @@ STAGES = ("tune", "infer", "eval")
 TASKS = ("motion", "hypo", "pattern", "nav", "view", "geo")
 
 
+def validate_physical_gpu_group(group):
+    """Validate explicit physical indices without imposing a host-specific allowlist."""
+    if (not isinstance(group, list) or not group
+            or any(type(index) is not int or index < 0 for index in group)):
+        raise ValueError("GPU groups must be non-empty lists of nonnegative physical GPU indices")
+    if len(set(group)) != len(group):
+        raise ValueError("A physical GPU index cannot appear twice in one group")
+    return list(group)
+
+
+def validate_physical_gpu_groups(groups):
+    """Validate configured groups and prevent duplicate or overlapping assignments."""
+    if not isinstance(groups, list) or not groups:
+        raise ValueError("At least one physical GPU group must be configured")
+    seen = set()
+    validated = []
+    for group in groups:
+        group = validate_physical_gpu_group(group)
+        overlap = seen.intersection(group)
+        if overlap:
+            raise ValueError("Physical GPU groups overlap: {}".format(sorted(overlap)))
+        seen.update(group)
+        validated.append(group)
+    return validated
+
+
+_GPU_UUID = re.compile(r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", re.IGNORECASE)
+_GPU_INDEX = re.compile(r"(?:0|[1-9][0-9]*)")
+
+
+def gpu_resource_lock_path(physical_index, lock_root="/tmp/qwen3vl-lora-tune-locks"):
+    """Return the shared lock path keyed by the configured physical GPU index."""
+    if type(physical_index) is not int or physical_index < 0:
+        raise ValueError("A GPU resource lock requires a nonnegative physical index")
+    return Path(lock_root) / "physical-{}.lock".format(physical_index)
+
+
+def _pci_bus_key(value):
+    parts = str(value).strip().lower().replace(".", ":").split(":")
+    if len(parts) != 4 or any(not re.fullmatch(r"[0-9a-fA-F]+", part) for part in parts):
+        raise ValueError("Invalid PCI bus identity: {}".format(value))
+    try:
+        domain, bus, device, function = (int(part, 16) for part in parts)
+    except ValueError as error:
+        raise ValueError("Invalid PCI bus identity: {}".format(value)) from error
+    if not (0 <= domain <= 0xFFFFFFFF and 0 <= bus <= 0xFF and 0 <= device <= 0x1F and 0 <= function <= 7):
+        raise ValueError("Invalid PCI bus identity: {}".format(value))
+    return domain, bus, device, function
+
+
+def parse_gpu_identity_query(query_output):
+    """Parse the complete nvidia-smi identity listing and verify PCI device order."""
+    rows = []
+    for line in query_output.splitlines():
+        if not line.strip():
+            continue
+        parts = [part.strip() for part in line.split(",")]
+        if (len(parts) != 3 or not parts[0].isdecimal()
+                or str(int(parts[0])) != parts[0] or not _GPU_UUID.fullmatch(parts[1])):
+            raise ValueError("Invalid physical GPU identity query result")
+        _pci_bus_key(parts[2])
+        rows.append({"physical_index": int(parts[0]), "uuid": parts[1], "pci_bus_id": parts[2]})
+    if (not rows
+            or len({row["physical_index"] for row in rows}) != len(rows)
+            or len({row["uuid"].lower() for row in rows}) != len(rows)
+            or len({_pci_bus_key(row["pci_bus_id"]) for row in rows}) != len(rows)):
+        raise ValueError("Physical GPU identities must be present and unique")
+    ordered = sorted(rows, key=lambda row: _pci_bus_key(row["pci_bus_id"]))
+    if [row["physical_index"] for row in ordered] != list(range(len(rows))):
+        raise ValueError("Physical GPU indices differ from CUDA PCI ordering")
+    return {row["physical_index"]: row for row in rows}
+
+
+def resolve_gpu_selection(selection, query_output):
+    """Resolve explicit physical indices or full GPU UUIDs without host allowlists."""
+    if isinstance(selection, str):
+        tokens = [item.strip() for item in selection.split(",")]
+    elif isinstance(selection, (list, tuple)):
+        tokens = []
+        for item in selection:
+            if type(item) is int and item >= 0:
+                tokens.append(str(item))
+            elif isinstance(item, str):
+                tokens.append(item.strip())
+            else:
+                raise ValueError("GPU selection must contain physical indices or full GPU UUIDs")
+    else:
+        raise ValueError("GPU selection must be an explicit list or comma-separated string")
+    if (not tokens or any(not token for token in tokens)
+            or any(not _GPU_INDEX.fullmatch(token)
+                   and not _GPU_UUID.fullmatch(token) for token in tokens)):
+        raise ValueError("GPU selection must contain nonnegative physical indices or full GPU UUIDs")
+    normalized = [token.lower() if token.startswith("GPU-") else token for token in tokens]
+    if len(set(normalized)) != len(normalized):
+        raise ValueError("GPU selection contains duplicate devices")
+
+    identities = parse_gpu_identity_query(query_output)
+    by_uuid = {row["uuid"].lower(): index for index, row in identities.items()}
+    physical_ids = []
+    for token in tokens:
+        index = int(token) if token.isdecimal() else by_uuid.get(token.lower())
+        if index is None or index not in identities:
+            raise ValueError("A selected physical GPU identity is absent")
+        physical_ids.append(index)
+    if len(set(physical_ids)) != len(physical_ids):
+        raise ValueError("GPU selection resolves to duplicate physical devices")
+    return {
+        "physical_ids": physical_ids,
+        "uuids": [identities[index]["uuid"] for index in physical_ids],
+        "pci_bus_ids": [identities[index]["pci_bus_id"] for index in physical_ids],
+    }
+
+
+def gpu_identity_for_group(group, query_output):
+    """Resolve configured physical indices to UUID/PCI identities."""
+    group = validate_physical_gpu_group(group)
+    return resolve_gpu_selection(group, query_output)
+
+
 def utc_now():
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 

@@ -10,7 +10,8 @@ import time
 import traceback
 
 from .artifacts import ManifestVerificationCache, check_manifest
-from .common import fingerprint, read_json, utc_now, write_json_atomic
+from .common import (fingerprint, read_json, utc_now, validate_physical_gpu_groups,
+                     write_json_atomic)
 from .config import resolve_job_config
 from .orchestration_logging import run_logged
 from .infer_worker import inspect_predictions, load_samples
@@ -163,14 +164,15 @@ def _context(run_dir):
 
 def _resources(config, job_id):
     infer = config["infer"]
-    groups = infer["run"]["gpu_groups"]
+    try:
+        groups = validate_physical_gpu_groups(infer["run"]["gpu_groups"])
+    except ValueError as error:
+        raise ValueError("Infer job {} has invalid physical GPU groups: {}".format(job_id, error)) from error
     tensor_parallel_size = infer["params"]["tensor_parallel_size"]
     resources = []
     for index, group in enumerate(groups):
-        if (not group or len(group) != tensor_parallel_size
-                or any(type(gpu) is not int or gpu not in (1, 2, 3) for gpu in group)
-                or len(set(group)) != len(group)):
-            raise ValueError("Infer job {} must use unique physical GPU groups 1-3 matching tensor_parallel_size".format(job_id))
+        if len(group) != tensor_parallel_size:
+            raise ValueError("Infer job {} GPU group size must match tensor_parallel_size".format(job_id))
         resources.append({"group_index": index, "physical_gpu_ids": list(group)})
     if not resources:
         raise ValueError("Infer job has no configured physical GPU group: " + job_id)
