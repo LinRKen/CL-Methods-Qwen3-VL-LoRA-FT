@@ -37,7 +37,7 @@
 
 脚本默认使用 `/home/linruikang/data/envs/Qwen3VL-vLLM/bin/python`（`Qwen3VL-vLLM` 环境），也可用 `EVAL_PYTHON` 显式指定解释器。环境需有 vLLM >= 0.11.0 和支持 Qwen3-VL 的 Transformers；权重必须本地可读，离线加载，不下载模型、不修改环境。默认模型 4B；参考实现用 8B，跨模型结果属于不同评测配置。
 
-Python 入口检查 GPU 后才导入 Transformers/vLLM：必须显式选择物理 GPU 1–3 或完整 UUID；核对 nvidia-smi 身份与 PCI 序，并将物理设备限制传递给 worker。GPU 0 永远禁止，失败则停止，不自动回退。tensor parallel 数必须等于所选卡数。对已完整的 resume 仅重建汇总时不启动 GPU。
+Python 入口在导入 Transformers/vLLM 前要求显式选择物理 GPU 编号或完整 UUID，核对 nvidia-smi 身份与 PCI 顺序，并将选定设备传递给 worker。代码不内置编号白名单或主机特定禁用规则；核验失败即停止，不自动回退。tensor parallel 数必须等于所选卡数。对已完整的 resume 仅重建汇总时不启动 GPU。
 
 示例（占位输入路径；本轮未执行）：
 
@@ -60,4 +60,4 @@ bash evaluation/COSINE/eval_cosine.sh
 - `judge.metrics.json`：全量完成后原子写入的汇总与分组指标。
 
 默认拒绝覆盖产物。`--overwrite` 只删除上述三个文件，不清理整个目录；不接受它们为软链接。
-续跑需使用相同 `OUTPUT_DIR`、输入和配置并附 `--resume`。指纹核对输入/标注 SHA256、模型配置文件 SHA256、权重文件名/大小/mtime、源码哈希、依赖版本、生成配置及每条样本/回复。权重文件不计算完整内容哈希；若内容替换但大小与 mtime 保持不变，指纹无法识别。允许在物理 1–3 卡间切换，raw 每行记实际 GPU。完整结果续跑只重建 scored 与 metrics，不加载模型。截断/损坏的 raw 行会报错，需人工检查；未完成样本的中间修复尝试会重跑。
+续跑需使用相同 `OUTPUT_DIR`、输入和配置并附 `--resume`。指纹核对输入/标注 SHA256、模型配置文件 SHA256、权重文件名/大小/mtime、源码哈希、依赖版本、生成配置及每条样本/回复。权重文件不计算完整内容哈希；若内容替换但大小与 mtime 保持不变，指纹无法识别。允许在当前主机上显式配置的物理卡之间切换，raw 每行记实际 GPU。完整结果续跑只重建 scored 与 metrics，不加载模型。截断/损坏的 raw 行会报错，需人工检查；未完成样本的中间修复尝试会重跑。

@@ -10,7 +10,8 @@ import subprocess
 import time
 
 from .artifacts import ManifestVerificationCache, check_manifest, make_manifest
-from .common import TASKS, fingerprint, read_json, require_id, sha256_file, utc_now, write_json_atomic
+from .common import (TASKS, fingerprint, gpu_resource_lock_path, read_json, require_id,
+                     sha256_file, utc_now, validate_physical_gpu_group, write_json_atomic)
 from .config import resolve_job_config
 from .eval_worker import inspect_evaluation, pair_id, prepare_pair
 from .infer_executor import _environment, _gpu_identity
@@ -363,10 +364,9 @@ def execute_eval_job(job_dir, *, gpu_group_index=0, input_manifests=None):
         if type(gpu_group_index) is not int or not 0 <= gpu_group_index < len(groups):
             raise ValueError("gpu_group_index must select one frozen eval.run.gpu_groups entry")
         group = groups[gpu_group_index]
-        if (not group or len(group) != config["eval"]["params"]["tensor_parallel_size"]
-                or any(type(index) is not int or index not in (1, 2, 3) for index in group)
-                or len(set(group)) != len(group)):
-            raise ValueError("Assign unique physical GPUs 1, 2, 3 matching tensor_parallel_size")
+        group = validate_physical_gpu_group(group)
+        if len(group) != config["eval"]["params"]["tensor_parallel_size"]:
+            raise ValueError("Configured physical GPU group size must match tensor_parallel_size")
         output = Path(job["output_dir"])
         expected = Path(config["experiment"]["eval_root"]) / job["experiment_id"] / job["run_id"] / job["job_id"]
         if output != expected or output.exists() or output.is_symlink():
@@ -394,8 +394,7 @@ def execute_eval_job(job_dir, *, gpu_group_index=0, input_manifests=None):
                 capacity = parent_snapshot["config"]["eval"]["run"]["max_parallel_jobs"]
                 execution["stage_slot"] = stack.enter_context(_stage_slot(run_dir, capacity))
                 for physical in sorted(group):
-                    stack.enter_context(_exclusive(Path("/tmp/qwen3vl-lora-tune-locks") /
-                                        "physical-{}.lock".format(physical), blocking=True))
+                    stack.enter_context(_exclusive(gpu_resource_lock_path(physical), blocking=True))
                 input_verification_cache = ManifestVerificationCache()
                 job, inputs, pairs = _inputs(job_dir, job, snapshot, input_manifests, experiment_dir,
                                              verification_cache=input_verification_cache)

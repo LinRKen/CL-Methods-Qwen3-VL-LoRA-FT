@@ -17,9 +17,11 @@ from tempfile import TemporaryDirectory
 import time
 
 if __package__ in (None, ""):
-    from common import TASKS, fingerprint, read_json, sha256_file, utc_now, write_json_atomic
+    from common import (TASKS, fingerprint, gpu_identity_for_group, read_json, sha256_file,
+                        utc_now, validate_physical_gpu_group, write_json_atomic)
 else:
-    from .common import TASKS, fingerprint, read_json, sha256_file, utc_now, write_json_atomic
+    from .common import (TASKS, fingerprint, gpu_identity_for_group, read_json, sha256_file,
+                          utc_now, validate_physical_gpu_group, write_json_atomic)
 
 
 def load_samples(annotation_path, media_root):
@@ -89,21 +91,16 @@ def _request(path):
     payload = {key: value for key, value in request.items() if key != "request_fingerprint"}
     if request.get("schema_version") != 1 or request.get("request_fingerprint") != fingerprint(payload):
         raise ValueError("Inference request fingerprint mismatch")
-    group = request["physical_gpu_ids"]
-    if (not isinstance(group, list) or not group or len(set(group)) != len(group)
-            or any(type(index) is not int or index not in (1, 2, 3) for index in group)
-            or len(group) != request["params"]["tensor_parallel_size"]
+    group = validate_physical_gpu_group(request["physical_gpu_ids"])
+    if (len(group) != request["params"]["tensor_parallel_size"]
             or os.environ.get("CUDA_VISIBLE_DEVICES") != ",".join(map(str, group))
             or os.environ.get("CUDA_DEVICE_ORDER") != "PCI_BUS_ID"
             or os.environ.get("VLLM_WORKER_MULTIPROC_METHOD") != "spawn"):
-        raise ValueError("Worker must inherit the explicitly assigned physical GPUs 1-3")
+        raise ValueError("Worker GPU visibility must match the explicitly assigned physical GPU group")
     result = subprocess.run(["nvidia-smi", "--query-gpu=index,uuid,pci.bus_id",
                              "--format=csv,noheader,nounits"],
                             capture_output=True, text=True, check=True, timeout=15)
-    rows = {int(parts[0]): parts[1:] for line in result.stdout.splitlines() if line.strip()
-            for parts in [[part.strip() for part in line.split(",")]]}
-    identity = {"physical_ids": group, "uuids": [rows[index][0] for index in group],
-                "pci_bus_ids": [rows[index][1] for index in group]}
+    identity = gpu_identity_for_group(group, result.stdout)
     if identity != request["gpu_identity"]:
         raise ValueError("Physical GPU identity changed before the worker started")
     output = Path(request["output_dir"])

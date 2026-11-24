@@ -7,7 +7,8 @@ from pathlib import Path
 
 import yaml
 
-from .common import SCHEMA_VERSION, STAGES, TASKS, fingerprint, require_id
+from .common import (SCHEMA_VERSION, STAGES, TASKS, fingerprint, require_id,
+                     validate_physical_gpu_groups)
 
 DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "configs" / "default.yaml"
 SETTINGS = ("cl", "zero_shot", "multitask", "singletask", "transfer_round1", "transfer_round2",
@@ -145,15 +146,10 @@ def _check_leaf(value, rule, key):
         if rule in ("tasks", "task_order") and set(value) != set(TASKS):
             _fail(key, "must contain all six COSINE tasks exactly once")
     elif rule == "gpu_groups":
-        if not isinstance(value, list) or not value:
-            _fail(key, "expected groups such as [[2, 3]] or [[1], [2]]")
-        seen = set()
-        for group in value:
-            if (not isinstance(group, list) or not group
-                    or any(type(gpu) is not int or gpu not in (1, 2, 3) for gpu in group)
-                    or len(set(group)) != len(group) or seen.intersection(group)):
-                _fail(key, "groups must be non-empty and disjoint physical GPU subsets of 1,2,3; GPU 0 is forbidden")
-            seen.update(group)
+        try:
+            validate_physical_gpu_groups(value)
+        except ValueError as error:
+            _fail(key, str(error))
     else:
         raise AssertionError("Unknown field rule: {}".format(rule))
 

@@ -12,7 +12,8 @@ import time
 import uuid
 
 from .artifacts import check_manifest, make_manifest
-from .common import fingerprint, read_json, sha256_file, utc_now, write_json_atomic
+from .common import (fingerprint, gpu_resource_lock_path, read_json, sha256_file, utc_now,
+                     validate_physical_gpu_group, write_json_atomic)
 from .config import resolve_job_config
 from .records import bind_inputs, load_experiment, load_job, load_stage_run, register_artifact, update_status
 
@@ -376,13 +377,14 @@ def _gpu_identity(config, env, group):
     # Resolve selected identities via NVML without importing torch or creating CUDA contexts.
     source = ("import json; from qwenvl.train.wandb_utils import prepare_training_gpu_selection; "
               "s=prepare_training_gpu_selection(); "
-              "print(json.dumps({'physical_ids':s.physical_ids,'uuids':s.uuids}))")
+              "print(json.dumps({'physical_ids':s.physical_ids,'uuids':s.uuids,'pci_bus_ids':s.pci_bus_ids}))")
     result = subprocess.run([config["tune"]["run"]["python"], "-c", source],
                             cwd=str(Path(config["experiment"]["repo_root"]) / "qwen-vl-finetune"),
                             env=env, capture_output=True, text=True, check=True, timeout=30)
     identity = json.loads(result.stdout)
-    if identity["physical_ids"] != group or len(identity["uuids"]) != len(group):
-        raise ValueError("Physical GPU identity did not match the assigned group")
+    if (identity["physical_ids"] != group or len(identity["uuids"]) != len(group)
+            or len(identity["pci_bus_ids"]) != len(group)):
+        raise ValueError("Resolved GPU index/UUID/PCI identities do not match the assigned group")
     env["CUDA_VISIBLE_DEVICES"] = ",".join(identity["uuids"])
     gpu_filter = json.dumps(group)
     env["WANDB_X_STATS_GPU_DEVICE_IDS"] = gpu_filter
@@ -529,8 +531,7 @@ def execute_tune_job(job_dir, *, gpu_group_index=0, input_manifests=None, resume
         master_port = config["tune"]["run"]["master_port"] + gpu_group_index
         if master_port > 65535:
             raise ValueError("master_port plus GPU group index exceeds the TCP port range")
-        if not group or any(type(item) is not int or item not in (1, 2, 3) for item in group):
-            raise ValueError("Only explicitly assigned physical GPUs 1, 2, 3 are permitted")
+        group = validate_physical_gpu_group(group)
         if not config["tune"]["params"]["lora_enable"] or config["tune"]["params"]["tune_mm_vision"]:
             raise ValueError("This executor requires LoRA with a frozen visual encoder")
         output = Path(job["output_dir"])
@@ -560,7 +561,7 @@ def execute_tune_job(job_dir, *, gpu_group_index=0, input_manifests=None, resume
                 execution["stage_slot"] = stack.enter_context(_stage_slot(run_dir, capacity))
                 lock_root = Path("/tmp/qwen3vl-lora-tune-locks")
                 for physical in sorted(group):
-                    stack.enter_context(_exclusive(lock_root / "physical-{}.lock".format(physical), blocking=True))
+                    stack.enter_context(_exclusive(gpu_resource_lock_path(physical, lock_root), blocking=True))
                 port_id = fingerprint([config["tune"]["run"]["master_addr"], master_port])[:24]
                 stack.enter_context(_exclusive(lock_root / ("port-" + port_id + ".lock"), blocking=True))
                 job, inputs, identities, ds_sha = _inputs(job, snapshot, input_manifests,

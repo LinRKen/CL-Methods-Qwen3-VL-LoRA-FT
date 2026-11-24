@@ -18,10 +18,12 @@ import sys
 import time
 
 if __package__ in (None, ""):
-    from common import TASKS, fingerprint, read_json, require_id, sha256_file, utc_now, write_json_atomic
+    from common import (TASKS, fingerprint, read_json, require_id, sha256_file, utc_now,
+                        validate_physical_gpu_group, write_json_atomic)
     from infer_worker import inspect_predictions, load_samples
 else:
-    from .common import TASKS, fingerprint, read_json, require_id, sha256_file, utc_now, write_json_atomic
+    from .common import (TASKS, fingerprint, read_json, require_id, sha256_file, utc_now,
+                          validate_physical_gpu_group, write_json_atomic)
     from .infer_worker import inspect_predictions, load_samples
 
 
@@ -281,14 +283,12 @@ def _request(path):
     payload = {key: value for key, value in request.items() if key != "request_fingerprint"}
     if request.get("schema_version") != 1 or request.get("request_fingerprint") != fingerprint(payload):
         raise ValueError("Evaluation request fingerprint mismatch")
-    group = request["physical_gpu_ids"]
-    if (not isinstance(group, list) or not group or len(set(group)) != len(group)
-            or any(type(index) is not int or index not in (1, 2, 3) for index in group)
-            or len(group) != request["params"]["tensor_parallel_size"]
+    group = validate_physical_gpu_group(request["physical_gpu_ids"])
+    if (len(group) != request["params"]["tensor_parallel_size"]
             or os.environ.get("CUDA_VISIBLE_DEVICES") != ",".join(map(str, group))
             or os.environ.get("CUDA_DEVICE_ORDER") != "PCI_BUS_ID"
             or os.environ.get("VLLM_WORKER_MULTIPROC_METHOD") != "spawn"):
-        raise ValueError("Worker must inherit explicitly assigned physical GPUs 1-3")
+        raise ValueError("Worker GPU visibility must match the explicitly assigned physical GPU group")
     _check_sources(request)
     legacy = _legacy(request["repo_root"])
     args = argparse.Namespace(**request["params"])
