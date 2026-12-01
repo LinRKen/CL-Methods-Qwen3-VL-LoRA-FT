@@ -49,6 +49,7 @@ from qwenvl.train.argument import (
     TrainingArguments,
 )
 from transformers import AutoProcessor, Trainer, set_seed
+from qwenvl.train.gradient_init import isolated_initialization, randomize_lora_ab
 
 local_rank = None
 
@@ -106,6 +107,10 @@ def train(attn_implementation="flash_attention_2"):
     )
     model_args, data_args, training_args = parser.parse_args_into_dataclasses()
 
+    if training_args.lora_init_seed < 0:
+        raise ValueError("lora_init_seed must be nonnegative")
+    if training_args.gradient_record and not training_args.lora_enable:
+        raise ValueError("gradient_record requires LoRA training")
     local_rank = training_args.local_rank
     monitoring_callback = configure_swanlab_monitoring(training_args, _training_gpu_selection)
     resume = training_args.resume_checkpoint_path
@@ -220,7 +225,10 @@ def train(attn_implementation="flash_attention_2"):
                 bias="none",
                 task_type=TaskType.CAUSAL_LM,
             )
-            model = get_peft_model(model, lora_config)
+            with isolated_initialization(training_args.lora_init_seed):
+                model = get_peft_model(model, lora_config)
+                if training_args.lora_random_ab:
+                    randomize_lora_ab(model, training_args.lora_init_seed)
             policy = "base_model_with_fresh_training_state"
 
         trainable = [(name, parameter) for name, parameter in model.named_parameters()

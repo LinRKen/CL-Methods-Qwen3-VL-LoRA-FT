@@ -49,3 +49,10 @@ class TrainingArguments(transformers.TrainingArguments):
     lora_r: int = field(default=64)
     lora_alpha: int = field(default=128)
     lora_dropout: float = field(default=0.0)
+    # Exploration: both new matrices are random, so the initial BA is nonzero.
+    lora_random_ab: bool = field(default=True)
+    lora_init_seed: int = field(default=42)
+    gradient_record: bool = field(default=False)
+    gradient_record_root: str = field(default="/home/linruikang/data/results/CL-Methods/Qwen3-VL/LoRA-FT/visualization/gradient-records")
+    gradient_heatmap_root: str = field(default="/home/linruikang/data/results/CL-Methods/Qwen3-VL/LoRA-FT/visualization/heatmaps")
+    gradient_record_dir: Optional[str] = field(default=None)
