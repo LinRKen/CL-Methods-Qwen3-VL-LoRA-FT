@@ -49,6 +49,7 @@ from qwenvl.train.argument import (
     TrainingArguments,
 )
 from transformers import AutoProcessor, Trainer, set_seed
+from qwenvl.train.gradient_init import isolated_initialization, randomize_lora_ab
 
 local_rank = None
 
@@ -106,6 +107,10 @@ def train(attn_implementation="flash_attention_2"):
     )
     model_args, data_args, training_args = parser.parse_args_into_dataclasses()
 
+    if training_args.lora_init_seed < 0:
+        raise ValueError("lora_init_seed must be nonnegative")
+    if training_args.gradient_record and not training_args.lora_enable:
+        raise ValueError("gradient_record requires LoRA training")
     local_rank = training_args.local_rank
     monitoring_callback = configure_swanlab_monitoring(training_args, _training_gpu_selection)
     resume = training_args.resume_checkpoint_path
@@ -220,7 +225,10 @@ def train(attn_implementation="flash_attention_2"):
                 bias="none",
                 task_type=TaskType.CAUSAL_LM,
             )
-            model = get_peft_model(model, lora_config)
+            with isolated_initialization(training_args.lora_init_seed):
+                model = get_peft_model(model, lora_config)
+                if training_args.lora_random_ab:
+                    randomize_lora_ab(model, training_args.lora_init_seed)
             policy = "base_model_with_fresh_training_state"
 
         trainable = [(name, parameter) for name, parameter in model.named_parameters()
@@ -238,8 +246,18 @@ def train(attn_implementation="flash_attention_2"):
             model.model.print_trainable_parameters()
     
     data_module = make_supervised_data_module(processor, data_args=data_args)
-    trainer = Trainer(
-        model=model, processing_class=tokenizer, args=training_args, **data_module
+    trainer_class = Trainer
+    trainer_options = {}
+    if training_args.gradient_record:
+        from qwenvl.train.gradient_trainer import GradientRecordingTrainer
+        from qwenvl.train.gradient_io import sha256
+        trainer_class = GradientRecordingTrainer
+        trainer_options["gradient_context"] = {
+            "model": vars(model_args), "data": vars(data_args),
+            "annotation_sha256": sha256(data_args.annotation_path) if data_args.annotation_path else None,
+            "adapter_policy": policy}
+    trainer = trainer_class(
+        model=model, processing_class=tokenizer, args=training_args, **data_module, **trainer_options
     )
     if monitoring_callback is not None:
         trainer.remove_callback(WandbCallback)
@@ -247,6 +265,7 @@ def train(attn_implementation="flash_attention_2"):
 
     # None starts a new optimizer/scheduler/epoch/step even when adapter weights were loaded.
     result = trainer.train(resume_from_checkpoint=resume)
+    gradient_record_path = trainer.finish_gradient_recording() if training_args.gradient_record else None
     # Keep a complete final checkpoint even when the configured interval does not
     # land on the last step. All ranks participate in DeepSpeed checkpoint saving.
     trainer.accelerator.wait_for_everyone()
@@ -264,6 +283,7 @@ def train(attn_implementation="flash_attention_2"):
     if trainer.is_world_process_zero():
         processor.save_pretrained(str(final_output))
         summary = {
+            "gradient_record": gradient_record_path,
             "global_step": trainer.state.global_step,
             "epoch": trainer.state.epoch,
             "train_samples": len(data_module["train_dataset"]),

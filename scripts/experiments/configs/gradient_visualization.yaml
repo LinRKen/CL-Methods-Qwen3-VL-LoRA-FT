@@ -1,0 +1,14 @@
+# Exploration only. Inherits default.yaml; choose the desired physical GPUs.
+experiment:
+  name: lora-gradient-exploration
+  setting: singletask
+  enabled_stages: [tune]
+tune:
+  params:
+    lora_random_ab: true
+    lora_init_seed: 42
+    data_seed: 42
+    seed: 42
+    gradient_record: true
+  run:
+    gpu_groups: [[2, 3]]

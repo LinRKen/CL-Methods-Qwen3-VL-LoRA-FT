@@ -19,7 +19,7 @@ TRANSITIONS = {
 }
 STAGE_OUTPUT_ROOTS = {"tune": "checkpoints_root", "infer": "infer_root", "eval": "eval_root"}
 STAGE_ARTIFACTS = {
-    "tune": {"adapter", "checkpoint", "summary"},
+    "tune": {"adapter", "checkpoint", "summary", "gradient_record"},
     "infer": {"prediction", "summary"},
     "eval": {"judge_raw", "judge_scored", "metrics", "summary"},
 }
