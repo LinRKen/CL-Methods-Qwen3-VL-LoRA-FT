@@ -45,6 +45,12 @@ tune:
     lora_r: 128
     lora_alpha: 256
     lora_dropout: 0.0
+    # Exploration branch: new A/B use independent fan-in Kaiming uniform, BA != 0.
+    lora_random_ab: true
+    lora_init_seed: 42
+    gradient_record: false
+    gradient_record_root: /home/linruikang/data/results/CL-Methods/Qwen3-VL/LoRA-FT/visualization/gradient-records
+    gradient_heatmap_root: /home/linruikang/data/results/CL-Methods/Qwen3-VL/LoRA-FT/visualization/heatmaps
     min_pixels: 784
     max_pixels: 50176
     video_min_frames: 4

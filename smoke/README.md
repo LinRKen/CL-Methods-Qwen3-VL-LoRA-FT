@@ -1,6 +1,6 @@
 # Smoke 测试
 
-本目录用于管理快速验证训练、推理及辅助功能的测试代码、配置、少量固定样本和验证报告。当前已准备目录结构及外部数据、结果访问入口，尚未新增或运行任何测试。
+本目录管理训练、推理及辅助功能的快速验证代码、配置、少量固定样本和报告。当前已加入 LoRA A/B 梯度记录与 heatmap 绘制的 smoke 验证；报告和完整运行证据分别记录在仓库内及外部 results。
 
 ## 目录结构
 
@@ -44,7 +44,16 @@ smoke/
 
 ## 添加与运行测试
 
-目前尚无 smoke 脚本、测试配置或可执行的测试命令。后续每项测试应说明：
+当前已提供 LoRA 梯度功能验证脚本，CPU 部分可直接复现：
+
+~~~bash
+cd /home/linruikang/CL/CL-Methods/Qwen3-VL/LoRA-FT
+CUDA_VISIBLE_DEVICES='' PYTHONDONTWRITEBYTECODE=1 /home/linruikang/data/envs/Qwen3VL-LoRA-FT/bin/python smoke/scripts/test_gradient_visualization.py
+~~~
+
+真实模型短训练由 smoke/scripts/run_qwen_gradient_smoke.py 启动；它检查调用方在 CUDA_VISIBLE_DEVICES 中指定的两张卡 UUID，不会自动挑选设备。该 smoke 仅使用 4 条样本和 2 个 optimizer steps。独立绘图测试由 smoke/scripts/test_gradient_render.py 执行，参数为 --record <记录目录> --output <新输出目录>；依赖见 scripts/visualization/requirements.txt，不导入 torch 或使用 GPU。
+
+每项测试应说明：
 
 1. 验证目标及通过条件。
 2. 所需环境、依赖和输入；固定样本记录来源、样本 ID 及预期输出。
@@ -63,7 +72,7 @@ smoke/
 - 外部结果目录和关键证据文件位置。
 - 已验证范围、失败项和仍未验证的限制。
 
-不得将计划中的测试或尚未返回的运行写成已通过。
+不得将计划中的测试或尚未返回的运行写成已通过。LoRA 梯度记录与 heatmap 的本轮验证报告：smoke/reports/lora-gradient-visualization-20261201.md。
 
 ## GPU 使用约束
 

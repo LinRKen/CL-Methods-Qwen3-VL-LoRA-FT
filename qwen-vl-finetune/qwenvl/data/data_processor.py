@@ -452,6 +452,17 @@ class LazySupervisedDataset(Dataset):
         ]
         label = self.processor.tokenizer.decode(labels, skip_special_tokens=False)
 
+        if getattr(self, "gradient_record", False):
+            # Attach identities only after successful processing, so loader retries
+            # report the actual fallback source, not the requested sampler index.
+            import hashlib
+            data_dict["__gradient_samples__"] = [
+                {"id": source.get("id") if source.get("id") is not None
+                    else (source.get("_meta") or {}).get("id"),
+                 "image": source.get("image"), "video": source.get("video"),
+                 "source_sha256": hashlib.sha256(json.dumps(source, sort_keys=True,
+                    ensure_ascii=False).encode("utf-8")).hexdigest()}
+                for source in sources]
         return data_dict
 
     def _get_packed_item(self, sources) -> Dict[str, torch.Tensor]:
@@ -529,6 +540,9 @@ class LazySupervisedDataset(Dataset):
                         ),
                     }
                 )
+            if getattr(self, "gradient_record", False):
+                new_data_dict["__gradient_samples__"] = [
+                    item for data in data_list for item in data["__gradient_samples__"]]
             return new_data_dict
 
 
