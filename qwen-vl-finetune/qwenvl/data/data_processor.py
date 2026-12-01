@@ -457,7 +457,9 @@ class LazySupervisedDataset(Dataset):
             # report the actual fallback source, not the requested sampler index.
             import hashlib
             data_dict["__gradient_samples__"] = [
-                {"id": source.get("id"), "image": source.get("image"), "video": source.get("video"),
+                {"id": source.get("id") if source.get("id") is not None
+                    else (source.get("_meta") or {}).get("id"),
+                 "image": source.get("image"), "video": source.get("video"),
                  "source_sha256": hashlib.sha256(json.dumps(source, sort_keys=True,
                     ensure_ascii=False).encode("utf-8")).hexdigest()}
                 for source in sources]
