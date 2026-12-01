@@ -74,7 +74,11 @@ TUNE_FIELDS = {
     "base_interval": "positive_int", "eval_strategy": ("no",), "save_strategy": ("epoch", "steps"),
     "save_steps": "positive_int", "save_total_limit": "positive_int",
     "report_to": ("wandb", "none"), "deepspeed": "text",
+    "lora_random_ab": "bool", "lora_init_seed": "nonnegative_int",
+    "gradient_record": "bool", "gradient_record_root": "path", "gradient_heatmap_root": "path",
 }
+VIZ_OPTIONAL_FIELDS = ("lora_random_ab", "lora_init_seed", "gradient_record",
+                       "gradient_record_root", "gradient_heatmap_root")
 INFER_FIELDS = {
     "batch_size": "positive_int", "dtype": ("bfloat16", "float16", "float32"),
     "tensor_parallel_size": "positive_int", "gpu_memory_utilization": "positive_ratio",
@@ -196,7 +200,8 @@ def validate_config(value, partial=False):
             _fail(stage, "params, run and jobs must all be present after inheritance")
         for name, fields in (("params", PARAM_FIELDS[stage]), ("run", RUN_FIELDS[stage])):
             if name in section:
-                _check_mapping(section[name], fields, stage + "." + name, partial)
+                _check_mapping(section[name], fields, stage + "." + name, partial,
+                               optional=VIZ_OPTIONAL_FIELDS if stage == "tune" and name == "params" else ())
         if "jobs" in section:
             if not isinstance(section["jobs"], dict):
                 _fail(stage + ".jobs", "expected a mapping keyed by low-level job ID")
@@ -247,6 +252,8 @@ def validate_config(value, partial=False):
         _fail("tune.params", "this pipeline requires LoRA with a frozen vision encoder")
     if tune["data_flatten"] and tune["data_packing"]:
         _fail("tune.params", "data_flatten and data_packing cannot both be true")
+    if tune.get("gradient_record", False) and tune["fp16"]:
+        _fail("tune.params.fp16", "gradient recording supports FP32/BF16 only")
 
 
 def _load_yaml(path):

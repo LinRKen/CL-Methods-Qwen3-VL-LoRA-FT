@@ -18,7 +18,11 @@ def isolated_initialization(seed):
     with torch.random.fork_rng(devices=devices):
         random.seed(seed)
         np.random.seed(seed % (2 ** 32))
-        torch.manual_seed(seed)
+        # torch.manual_seed also seeds every visible CUDA device. Only touch the
+        # current rank's device, whose state is protected by fork_rng.
+        torch.random.default_generator.manual_seed(seed)
+        if devices:
+            torch.cuda.manual_seed(seed)
         try:
             yield
         finally:

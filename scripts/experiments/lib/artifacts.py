@@ -7,7 +7,7 @@ import os
 from .common import SCHEMA_VERSION, STAGES, fingerprint, require_id, sha256_file
 
 ARTIFACT_KINDS = ("base_model", "judge_model", "processor", "adapter", "checkpoint", "annotation",
-                  "prediction", "judge_raw", "judge_scored", "metrics", "summary")
+                  "prediction", "judge_raw", "judge_scored", "metrics", "summary", "gradient_record")
 
 
 class ManifestVerificationCache:
@@ -71,7 +71,7 @@ def path_identity(path):
 
 
 def _check_kind_path(kind, path):
-    directory_kinds = ("base_model", "judge_model", "processor", "adapter", "checkpoint")
+    directory_kinds = ("base_model", "judge_model", "processor", "adapter", "checkpoint", "gradient_record")
     if kind in directory_kinds:
         if not path.is_dir():
             raise ValueError("{} artifact must be an exact directory: {}".format(kind, path))

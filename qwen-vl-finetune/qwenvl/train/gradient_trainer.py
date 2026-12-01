@@ -44,9 +44,10 @@ class GradientRecordingTrainer(Trainer):
             config = {"training": self.args.to_dict(), **self.gradient_context}
             (self.gradient_path / "resolved_config.yaml").write_text(
                 yaml.safe_dump(config, allow_unicode=True, sort_keys=False))
-            repo = Path(__file__).resolve().parents[4]
+            repo = Path(__file__).resolve().parents[3]
             self.gradient_manifest = {"schema": SCHEMA, "status": "recording",
                 "world_size": self.args.world_size, "configuration": config,
+                "resolved_config_sha256": sha256(self.gradient_path / "resolved_config.yaml"),
                 "provenance": provenance(repo), "stages": {},
                 "initialization": "new A/B Kaiming uniform; inherited adapter unchanged",
                 "gradient_semantics": "native Trainer loss, distributed reduction, unscaled, before clipping",
@@ -149,10 +150,11 @@ class GradientRecordingTrainer(Trainer):
         rank = self.args.process_index
         path = self.gradient_path / "batch" / ("rank-%05d.pt" % rank)
         self._rank_io(lambda: self.gradient_cache.save(path, rank, self.args.world_size))
-        if self.is_world_process_zero():
+        def record_batches():
             self.gradient_manifest["batch"] = [{"rank": i, "file": "batch/rank-%05d.pt" % i,
                 "sha256": sha256(self.gradient_path / "batch" / ("rank-%05d.pt" % i))}
                 for i in range(self.args.world_size)]
+        self._rank_io(lambda: record_batches() if self.is_world_process_zero() else None)
         self._capture("before")
 
     def training_step(self, model, inputs, num_items_in_batch=None):
@@ -254,7 +256,9 @@ class GradientRecordingTrainer(Trainer):
         self._rank_io(save_report)
         def complete():
             self.gradient_manifest.update(status="complete", final_global_step=self.state.global_step,
-                state_reports=["after/state-rank-%05d.json" % i for i in range(self.args.world_size)])
+                state_reports=[{"file": "after/state-rank-%05d.json" % i,
+                                "sha256": sha256(self.gradient_path / "after" / ("state-rank-%05d.json" % i))}
+                               for i in range(self.args.world_size)])
             self._publish()
         self._rank_io(lambda: complete() if self.is_world_process_zero() else None)
         for handle in self.gradient_handles:

@@ -1,5 +1,10 @@
 # COSINE 实验配置与产物基础
 
+探索分支新增 LoRA 完整梯度记录和独立 heatmap 绘图。配置示例见
+[configs/gradient_visualization.yaml](configs/gradient_visualization.yaml)，
+使用说明见 [LoRA 梯度记录与 heatmap](../visualization/README.md)。
+gradient_record 默认关闭；新建 adapter 的 A/B 双随机初始化默认开启，继承参数不重置。
+
 本目录实现实验配置、计划、运行记录、产物清单，低级 LoRA tune、Adapter/base infer 和批量 Qwen 柔性 eval 执行器，以及高级 tune、infer 和 eval 编排与结果汇总。YAML 中的参数为待最终核对的初始值。
 
 ## 环境与目录

@@ -36,7 +36,7 @@ class ModelReplayState:
         self.modules = []
         for module in model.modules():
             buffers = {key: (value, cpu_copy(value)) for key, value in module._buffers.items()}
-            caches = {key: (key in vars(module), cpu_copy(vars(module).get(key)))
+            caches = {key: (key in vars(module), vars(module).get(key), cpu_copy(vars(module).get(key)))
                       for key in self.CACHE_NAMES}
             self.modules.append((module, module.training, buffers, caches))
 
@@ -50,12 +50,13 @@ class ModelReplayState:
                     module._buffers[key] = original
                     if original is not None:
                         original.data = value.to(original.device)
-                for key, (existed, value) in caches.items():
+                for key, (existed, original, value) in caches.items():
                     if existed:
-                        current = vars(module).get(key)
-                        if isinstance(value, torch.Tensor) and isinstance(current, torch.Tensor):
-                            value = value.to(current.device)
-                        setattr(module, key, value)
+                        if isinstance(original, torch.Tensor):
+                            original.data = value.to(original.device)
+                            setattr(module, key, original)
+                        else:
+                            setattr(module, key, value)
                     elif key in vars(module):
                         delattr(module, key)
 

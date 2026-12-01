@@ -20,6 +20,12 @@ from .records import bind_inputs, load_experiment, load_job, load_stage_run, reg
 FRESH = "base_model_fresh_optimizer_scheduler_epoch_global_step"
 CONTINUE = "continue_existing_adapter_reset_optimizer_scheduler_epoch_global_step"
 RESTORE = "restore_full_checkpoint"
+GRADIENT_ROOT = "/home/linruikang/data/results/CL-Methods/Qwen3-VL/LoRA-FT/visualization/gradient-records"
+
+
+def gradient_record_path(job, config):
+    root = Path(config["tune"]["params"].get("gradient_record_root", GRADIENT_ROOT))
+    return root.joinpath(*(job[key] for key in ("experiment_id", "run_id", "job_id")))
 
 
 @contextmanager
@@ -407,6 +413,10 @@ def build_tune_command(job, config, inputs, output, world_size, *, master_port=N
                  "media_root": config["experiment"]["dataset_root"],
                  "output_dir": str(output / "checkpoints"), "final_adapter_dir": str(output / "adapter"),
                  "run_name": "/".join(job[key] for key in ("experiment_id", "run_id", "job_id"))}
+    # Old frozen snapshots predate this exploration: retain PEFT's original init.
+    arguments.setdefault("lora_random_ab", False)
+    if params.get("gradient_record", False):
+        arguments["gradient_record_dir"] = str(gradient_record_path(job, config))
     for manifest in inputs.values():
         if manifest["kind"] == "checkpoint":
             arguments["resume_checkpoint_path"] = manifest["path"]
@@ -513,9 +523,33 @@ def _register_outputs(job_dir, job, config, inputs, identities, deepspeed_sha256
     manifests.extend(checkpoints)
     manifests.append(("training-summary", make_manifest("summary", output / "checkpoints" / "training_result.json",
                                                        producer=producer, metadata=metadata)))
+    if params.get("gradient_record", False):
+        path = gradient_record_path(job, config)
+        if summary.get("gradient_record") != str(path):
+            raise ValueError("Training result does not bind the expected gradient record")
+        # Reader imports numpy/safetensors only. Run with the same environment as
+        # training so the high-level coordinator needs no tensor dependencies.
+        environment = os.environ.copy()
+        environment["CUDA_VISIBLE_DEVICES"] = ""
+        environment["PYTHONPATH"] = str(Path(config["experiment"]["repo_root"]) / "qwen-vl-finetune")
+        subprocess.run([config["tune"]["run"]["python"], "-c",
+                        "from qwenvl.train.gradient_record import validate_record; import sys; validate_record(sys.argv[1])",
+                        str(path)], env=environment, check=True, timeout=300)
+        record = read_json(path / "manifest.json")
+        if (record["world_size"] != world_size or record["final_global_step"] != summary["global_step"]
+                or record["configuration"]["training"]["run_name"] != arguments_run_name(job)
+                or record["configuration"]["annotation_sha256"] != sha256_file(
+                    inputs["annotation-{}-train".format(job["task"])]["path"])):
+            raise ValueError("Gradient record describes a different training job")
+        manifests.append(("gradient-record", make_manifest("gradient_record", path, producer=producer,
+                                                           metadata=metadata)))
     for role, manifest in manifests:
         register_artifact(job_dir, role, manifest)
     return {role: manifest["fingerprint"] for role, manifest in manifests}
+
+
+def arguments_run_name(job):
+    return "/".join(job[key] for key in ("experiment_id", "run_id", "job_id"))
 
 
 def execute_tune_job(job_dir, *, gpu_group_index=0, input_manifests=None, resume_training_state=None):
@@ -571,6 +605,17 @@ def execute_tune_job(job_dir, *, gpu_group_index=0, input_manifests=None, resume
                     resolved_output = output.resolve()
                     if path == resolved_output or path in resolved_output.parents or resolved_output in path.parents:
                         raise ValueError("Output and input payloads must not overlap")
+                if config["tune"]["params"].get("gradient_record", False):
+                    record_path = gradient_record_path(job, config)
+                    if record_path.exists() or record_path.is_symlink():
+                        raise ValueError("Gradient record already exists: " + str(record_path))
+                    protected = [output.resolve(), job_dir.resolve(),
+                                 Path(config["experiment"]["repo_root"]).resolve(),
+                                 Path(config["experiment"]["dataset_root"]).resolve()]
+                    protected.extend(Path(item["path"]).resolve() for item in inputs.values())
+                    target = record_path.resolve()
+                    if any(target == item or target in item.parents or item in target.parents for item in protected):
+                        raise ValueError("Gradient record overlaps training inputs, code or output")
                 output.mkdir(parents=True, exist_ok=False)
                 owns_output = True
                 (output / "logs" / "wandb").mkdir(parents=True)
