@@ -106,3 +106,7 @@ CUDA_VISIBLE_DEVICES='' /home/linruikang/data/envs/Qwen3VL-LoRA-FT/bin/python \
 每个 A/B 单独生成 before/after 并排图，共用对称零中心色标；不同参数可用不同范围。
 全零矩阵使用占位范围 [-1,1] 并注明实际 max_abs=0；missing 明确显示为缺失。
 图片显示分辨率不改变原始矩阵完整性。已有 render ID 拒绝覆盖，换 ID 即可重绘。
+
+## 浏览器查看已有 heatmap
+
+只读网站入口与 SSH 端口转发方法见 [web/README.md](web/README.md)。支持按 task、层、模块、A/B 筛选、搜索、分页、大图缩放及原图下载；只读取已有图片和 manifest，不触发训练或重新绘图。
