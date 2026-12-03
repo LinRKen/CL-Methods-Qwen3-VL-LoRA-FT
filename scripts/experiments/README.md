@@ -44,7 +44,7 @@
 - `lib/records.py`：experiment → 高级 stage run → 低级 job 的记录、依赖和状态接口。
 - `lib/artifacts.py`：外部输入及运行产物的来源、精确路径和内容清单。
 - `lib/common.py`：ID、时间、JSON、指纹、原子写入和记录锁。
-- `lib/tune_executor.py`：校验冻结 tune job、限定设备并执行一次训练，保存日志和运行证据、登记 adapter 与完整 checkpoint。
+- `lib/tune_executor.py`：校验冻结 tune job、限定设备并执行一次训练，保存日志和运行证据、登记最终 adapter 与训练摘要；不保存恢复 checkpoint。
 - `run_tune_job.py`：单 job 命令行入口；不调度同一高级 run 的其他 job。
 - `lib/infer_executor.py`：核对冻结 infer job 和输入来源，分配获准设备、启动一个 worker，并登记逐 task prediction 和运行汇总。
 - `lib/infer_worker.py`：一个 Adapter/base 只创建一个 vLLM engine，复用既有 COSINE 推理函数顺序完成该 job 的全部测试 task。
@@ -108,7 +108,7 @@ CL 两个模板均使用 setting: cl，通过 task_order 控制训练顺序；cl
 
 depends_on 仅表示同一高级 run 内的 job 执行先后；requires 描述必须绑定的 stage/job/kind/slot/task 产物。input_specs 则声明外部 base/judge model、processor 和每项 COSINE train/test 标注文件的角色、精确路径、来源及 task/split。job 启动前必须把这些 manifest 按角色显式绑定。跨 stage 通过产物引用衔接，不搜索最新 checkpoint。绑定内部产物时检查 experiment/stage/job 和 slot/task；manifest 本身保留精确 producer（experiment/stage/run/job）。一个 experiment 每个 stage 只建一个高级 run，重复实验用新的 experiment ID，避免同名 job 指向不同 stage run。
 
-跨 task 采用继续训练同一个已有 LoRA adapter 的方式，只继承参数，重置 optimizer、scheduler、epoch 和 global step。仅同一 task 的中断恢复可使用完整 checkpoint，并要求训练 task 及有效配置指纹一致；恢复时父 adapter 的清单仅保留来源关系，权重和训练状态都取自 checkpoint。
+跨 task 采用继续训练同一个已有 LoRA adapter 的方式，只继承参数，重置 optimizer、scheduler、epoch 和 global step。新训练不保存 optimizer、scheduler、RNG 或 DeepSpeed 恢复 checkpoint；中断任务从该 task 的父 adapter（独立任务从 base）重新开始，不恢复 task 内 step。旧完整 checkpoint 保持可读取、审计，不自动转换或删除。
 
 ## 记录与产物
 
@@ -169,19 +169,23 @@ python scripts/experiments/run_tune_job.py \
   --input parent-motion=/home/linruikang/data/results/CL-Methods/Qwen3-VL/LoRA-FT/<experiment-id>/stage-runs/tune/<run-id>/jobs/tune-01-motion/artifacts/adapter.json
 ~~~
 
-高级编排器恢复失败或中断的 tune run 时，使用 `--resume-from-run-dir <绝对 run 目录>`。它会在同一 experiment 中创建新的 recovery run 和独立输出目录，原失败/取消 run 与日志、checkpoint 保留；成功 job 仅在配置、外部输入和父 adapter 均匹配时复用已核验 adapter。失败 job 优先从已登记且完整的最高 global step checkpoint 恢复训练状态；只有任务、有效配置、数据/模型输入指纹、父 adapter、DeepSpeed 配置、冻结 GPU 分组和 world size 全部匹配时才使用该 checkpoint。没有匹配 checkpoint 时，独立任务从 base 开始，依赖任务从当前父 adapter 权重开始并重置 optimizer、scheduler、epoch 和 global step。若配置路径上的输入内容发生变化，新 run 会记录新的输入指纹，因此旧 checkpoint 和旧成功 adapter 都不会复用。恢复不会搜索 latest，也不会覆盖旧 attempt。恢复 run 成为 experiment 当前 tune run；此前 tune run 保存在 `retired_stage_runs` 中，以便审计和验证其 checkpoint provenance。
+高级编排器通过 `--resume-from-run-dir <绝对 run 目录>` 在同一 experiment 中创建新的 recovery run 和独立输出目录；原 run、日志和产物保持。成功 job 仅在配置、外部输入和父 adapter 全部匹配时复用已核验的最终 adapter。新精简模式（`save_strategy: "no"`）不产生或选择恢复 checkpoint：失败/中断 job 从本 task 起点重训，独立任务从 base 开始，依赖任务从当前父 adapter 开始，重置 optimizer、scheduler、epoch 和 global step。CL/Transfer 跨 task 继承也只用最终 adapter，不依赖 DeepSpeed 文件。恢复 run 成为 experiment 当前 tune run，旧 run 保留于 `retired_stage_runs`。
 
-低级单 job 入口仍通过 `--resume-training-state` 接收显式 checkpoint manifest；它不会自行选择 checkpoint 或重试终态 job。
+旧 `epoch`/`steps` 冻结记录保持可读取、推理、评测和成功产物审计，不改写其快照、指纹或文件；新执行器拒绝启动旧保存配置，须使用精简默认 YAML 创建新实验。新精简任务不接受低级 `--resume-training-state` 完整恢复，不能用最终 adapter 冒充恢复 checkpoint。
 
 base、processor 和 annotation manifest 按冻结的 input_specs 自动生成并校验；内部 adapter/checkpoint 必须显式指定。每个 job 使用冻结 GPU 分组的零起始索引，设备在启动 torchrun 前解析为本次配置所选物理 GPU 的 UUID，SwanLab 回调只采集同一物理设备组。GPU、端口及高级 tune run 的并行槽位使用文件锁协调；端口为 `master_port + gpu_group_index`。job 同步执行并将 stdout/stderr 写入 `logs/train.log`。
 
 每个训练 job 的 payload 路径为 `<checkpoints_root>/<experiment_id>/<run_id>/<job_id>/`，包含 `checkpoints/`、`adapter/`、`logs/` 和执行收据 `execution.json`。
 
 - `adapter/`：最终可复用的语言模型 LoRA 参数、PEFT 配置及 processor，不包含完整 base model；视觉编码器保持冻结。跨 task 只继承 adapter 权重，重置 optimizer、scheduler、epoch 和 global step。
-- `checkpoints/checkpoint-<global_step>/`：用于同一训练 task 显式恢复的训练 checkpoint，保留恢复所需的权重和训练状态。默认 `save_strategy: epoch`，每个 epoch 保存一次，`save_total_limit: 3`；目录名使用 global step，而不是 epoch 编号。
-- `checkpoints/training_result.json`：最终 step、样本数和训练结果。
+- `checkpoints/training_result.json`：最终 step、epoch、样本数、训练指标、权重来源和保存策略。历史目录名 `checkpoints/` 沿用，新模式中只含摘要。
+- `logs/`：训练和监控日志；执行收据在 job 根目录。
 
-adapter、checkpoint 和 summary manifest 登记在 job 记录树的 `artifacts/`；失败或中断时，执行器会尝试保留已完整写入的 checkpoint manifest。
+默认 `save_strategy: "no"`、`save_only_model: true`。`save_steps`/`save_total_limit` 仅保留兼容字段，在此模式下不生效。不会生成中间 checkpoint、trainer_state、optimizer、scheduler、RNG/scaler 状态或 DeepSpeed 分片。LoRA 入口在模型加载前拒绝中间保存配置。最终导出绕过 Trainer/Accelerate 的整模型 state_dict 与 DeepSpeed checkpoint fallback，逐个 gather 语言模型 A/B，由全局 rank 0 写标准 PEFT safetensors；不保存冻结的 LLM/视觉参数。保留必要配置、tokenizer 和 processor。
+
+摘要记录 `checkpoint_save_policy: final_adapter_only`、`can_resume_training_state: false` 及张量数/元素数/dtype。执行器核对 safetensors 头中的 A/B 名称、形状、rank、配对、字节范围和摘要，拒绝夹带冻结权重或恢复文件；只登记 adapter、training-summary。历史产物不自动清理。
+
+可视化分支的完整梯度、首个 effective batch 缓存与同次 tune 的 step1/final FP32 A/B 快照是独立实验记录，继续保留。step1 为首次成功 optimizer 更新之后，final 为同次 task 完成之后，不属于 DeepSpeed 恢复 checkpoint。
 
 job ID 来自冻结计划。未显式提供 experiment ID 时，系统按 `<experiment.name>-<UTC时间戳>-<8位随机后缀>` 生成；stage run ID 使用 stage 前缀和同类时间戳/后缀，时间戳格式为 `YYYYmmddTHHMMSSZ`。
 
@@ -338,7 +342,7 @@ SIGINT/SIGTERM 请求低级入口清理其 worker 并等待退出；高级层不
   --run-dir /home/linruikang/data/results/CL-Methods/Qwen3-VL/LoRA-FT/<experiment-id>/stage-runs/tune/<run-id>
 ~~~
 
-`--run-dir` 不接受 `--config`、`--default`、`--set` 或 `--experiment-id`，只读取冻结记录。接管要求高级 run 仍为 planned/running，所有 job 为未执行的 planned 或已成功的 succeeded；已成功 job 的 adapter 内容和来源通过 manifest 复核后跳过。已有 execution.json/输出的 planned job、running job 或 failed/cancelled job 会被拒绝，需先人工审查。不要同时用低级入口启动同一 run 的任务。高级入口不重置终态、不自动重试、不寻找最新 checkpoint；显式恢复仍使用低级入口绑定 checkpoint 后执行，成功后高级入口可以接管其余 planned jobs。
+`--run-dir` 不接受 `--config`、`--default`、`--set` 或 `--experiment-id`，只读取冻结记录。接管要求高级 run 仍为 planned/running，所有 job 为未执行的 planned 或已成功的 succeeded；已成功 job 的 adapter 内容和来源通过 manifest 复核后跳过。已有 execution.json/输出的 planned job、running job 或 failed/cancelled job 会被拒绝，需先人工审查。不要同时用低级入口启动同一 run 的任务。高级入口不重置终态、不自动重试；终态失败/中断用 `--resume-from-run-dir` 创建 recovery run，完成 adapter 复用，未完成 task 从起点重训。
 
 参数与资源分工：
 
@@ -361,7 +365,7 @@ Transfer-round1 和 Transfer-round2 使用相同的训练结构：第一轮在 m
 - 第二轮 job：`tune-round2-<source>-to-<target>`，其中 source 与 target 不同，训练 target/train，输出 slot 为 `round2-<source>-to-<target>`。
 - 第二轮只依赖同一高级 run 的 `tune-round1-<source>`。同一 source 的五个子 job 都从该第一轮 final adapter 独立开始，不串联彼此的训练结果。
 
-第二轮继续训练父 LoRA 参数，重新初始化 optimizer、scheduler、epoch 和 global step；不将 LoRA 合并到 base，不额外叠加 adapter，也不沿用父训练状态。只有显式的同 task checkpoint 恢复才使用完整训练状态，继续沿用低级入口的恢复规则。
+第二轮继续训练父 LoRA 参数，重新初始化 optimizer、scheduler、epoch 和 global step；不将 LoRA 合并到 base，不额外叠加 adapter，也不沿用父训练状态。新精简模式不提供同 task 内完整训练状态恢复。
 
 高级入口核对冻结计划的全部 36 个 job、排队顺序、task、依赖、requires、lineage、输出 slot 及模型/数据输入。第二轮启动前须等待其第一轮低级进程退出、job 成功且 final adapter 审计通过，再自动绑定该父 job 的绝对 manifest 路径。已有绑定必须与登记的父产物完全一致，不能换成其他 source、第二轮兄弟 job、其他 run 或最新 checkpoint。第一轮和第二轮的成功产物均核对轮次 lineage、训练状态策略与继承输入指纹。
 
@@ -411,6 +415,6 @@ CL-MHPNVG（easy2difficult）使用 configs/cl_mhpnvg.yaml，默认顺序为 mot
 
 即使 max_parallel_jobs 大于 1、配置了多组 GPU，单条 CL 链也只会有一个活动训练 job。前一阶段失败、adapter 审计失败或启动前继承检查失败时，不启动其后的阶段；fail_fast: false 也不能绕过依赖。SIGINT/SIGTERM 沿用高级停止和低级清理流程。已经成功的 adapter 保留，未启动的后续阶段记为 cancelled；失败和审计原因保存在汇总 details，依赖阻断的 job 另外记录 blocked_by。
 
---run-dir 可以接管仍为 planned/running 的高级 run，但已成功的 CL 阶段必须组成连续前缀；跳过之前会复核最终 adapter 和父权重绑定关系。非连续成功记录、错绑父 adapter、尚未成功的 producer 或已开始/终态失败的 job 均不会被当成新的训练入口。显式同 task 的完整 checkpoint 恢复仍由低级入口处理；恢复成功后可接管其余 planned 阶段，高级调度器不自动寻找 checkpoint 或创建 retry。
+--run-dir 可以接管仍为 planned/running 的高级 run，但已成功的 CL 阶段必须组成连续前缀；跳过之前会复核最终 adapter 和父权重绑定关系。非连续成功记录、错绑父 adapter、尚未成功的 producer 或已开始/终态失败的 job 均不会被当成新的训练入口。终态失败/中断用 `--resume-from-run-dir` 创建 recovery run，完成阶段复用 adapter，未完成阶段从父 adapter 重训。
 
 六个阶段的最终 adapter 分别保留在各自的 <checkpoints_root>/<experiment_id>/<run_id>/<job_id>/adapter/，后续训练不会覆盖前一阶段的权重。tune-summary.json 按训练顺序给出全部六个 adapter 及父子来源链，供后续 infer/eval 使用；现有计划仍是六个 adapter 分别测试六个 task，共 36 对结果，本轮不执行 infer/eval，也不调整 YAML 参数。

@@ -33,6 +33,8 @@ import transformers
 from transformers.integrations import WandbCallback
 
 from qwenvl.train.swanlab_utils import configure_swanlab_monitoring
+from qwenvl.train.lora_save import (FINAL_ADAPTER_ONLY, require_compact_lora_saving,
+                                   save_final_lora_adapter)
 
 from trainer import replace_qwen2_vl_attention_class
 
@@ -107,6 +109,8 @@ def train(attn_implementation="flash_attention_2"):
     model_args, data_args, training_args = parser.parse_args_into_dataclasses()
 
     local_rank = training_args.local_rank
+    if training_args.lora_enable:
+        require_compact_lora_saving(training_args)
     monitoring_callback = configure_swanlab_monitoring(training_args, _training_gpu_selection)
     resume = training_args.resume_checkpoint_path
     if resume is not None:
@@ -247,20 +251,13 @@ def train(attn_implementation="flash_attention_2"):
 
     # None starts a new optimizer/scheduler/epoch/step even when adapter weights were loaded.
     result = trainer.train(resume_from_checkpoint=resume)
-    # Keep a complete final checkpoint even when the configured interval does not
-    # land on the last step. All ranks participate in DeepSpeed checkpoint saving.
-    trainer.accelerator.wait_for_everyone()
-    final_checkpoint = output / f"checkpoint-{trainer.state.global_step}"
-    needs_final_checkpoint = [not final_checkpoint.exists() if trainer.is_world_process_zero() else None]
-    if torch.distributed.is_available() and torch.distributed.is_initialized():
-        torch.distributed.broadcast_object_list(needs_final_checkpoint, src=0)
-    if training_args.final_adapter_dir and needs_final_checkpoint[0]:
-        trainer._save_checkpoint(trainer.model, trial=None)
-    trainer.accelerator.wait_for_everyone()
-    trainer.save_state()
-
     model.config.use_cache = True
-    safe_save_model_for_hf_trainer(trainer=trainer, output_dir=str(final_output))
+    adapter_stats = None
+    if training_args.lora_enable:
+        adapter_stats = save_final_lora_adapter(trainer, str(final_output))
+    else:
+        trainer.save_state()
+        safe_save_model_for_hf_trainer(trainer=trainer, output_dir=str(final_output))
     if trainer.is_world_process_zero():
         processor.save_pretrained(str(final_output))
         summary = {
@@ -275,6 +272,9 @@ def train(attn_implementation="flash_attention_2"):
             "resume_checkpoint_path": resume,
             "adapter_name_or_path": model_args.adapter_name_or_path,
             "final_adapter_dir": str(final_output),
+            "checkpoint_save_policy": FINAL_ADAPTER_ONLY if training_args.lora_enable else "full_finetuning",
+            "can_resume_training_state": False if training_args.lora_enable else None,
+            "adapter_weights": adapter_stats,
             "metrics": result.metrics,
         }
         with (output / "training_result.json").open("w", encoding="utf-8") as handle:

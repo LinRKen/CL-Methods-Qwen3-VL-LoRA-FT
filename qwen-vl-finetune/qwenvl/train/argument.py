@@ -34,6 +34,8 @@ class TrainingArguments(transformers.TrainingArguments):
     cache_dir: Optional[str] = field(default=None)
     resume_checkpoint_path: Optional[str] = field(default=None)
     final_adapter_dir: Optional[str] = field(default=None)
+    save_strategy: str = field(default="no")
+    save_only_model: bool = field(default=True)
     optim: str = field(default="adamw_torch")
     model_max_length: int = field(
         default=512,

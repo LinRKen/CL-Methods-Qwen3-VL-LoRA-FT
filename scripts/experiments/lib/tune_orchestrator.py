@@ -609,6 +609,10 @@ def _recovery_checkpoint(source_dir, source_job, target_job, inputs):
         return None
     config = target_job["snapshot"]["config"]
     params = config["tune"]["params"]
+    if params["save_strategy"] == "no":
+        # Completed adapters are reused separately. Incomplete tasks start over;
+        # no optimizer/scheduler state is produced or selected by compact runs.
+        return None
     groups = config["tune"]["run"]["gpu_groups"]
     world_sizes = {len(group) for group in groups}
     source_receipt = read_json(source_dir / "execution.json") if (source_dir / "execution.json").is_file() else {}
