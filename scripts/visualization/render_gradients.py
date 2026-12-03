@@ -10,23 +10,28 @@ import uuid
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.colors import Normalize
-import numpy as np
 from safetensors import safe_open
 import yaml
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from gradient_scales import MODES, TITLES, display_mapping, gradient_statistics
 sys.path.insert(0, str(REPO / "qwen-vl-finetune"))
 from qwenvl.train.gradient_io import HEATMAP_ROOT, sha256, write_json
 from qwenvl.train.gradient_record import validate_record
 
 
 def render_record(directory, *, output_root=None, render_id=None, dpi=160,
-                  name_contains=None, image_format="png"):
+                  name_contains=None, image_format="png", normalizations=None,
+                  symlog_linthresh_ratio=1e-4):
     if type(dpi) is not int or dpi < 50 or dpi > 1200:
         raise ValueError("dpi must be an integer in [50, 1200]")
     if image_format not in ("png", "pdf", "svg"):
         raise ValueError("Unsupported image format")
+    modes = list(normalizations) if normalizations is not None else ["shared-linear"]
+    if not modes or len(modes) != len(set(modes)) or any(mode not in MODES for mode in modes):
+        raise ValueError("Select one or more distinct supported normalization modes")
+    display_mapping({}, modes[0], symlog_linthresh_ratio)
     root, record, stages, paths = validate_record(directory)
     source_sha = sha256(root / "manifest.json")
     output_root = Path(output_root or record.get("heatmap_root", HEATMAP_ROOT))
@@ -52,8 +57,9 @@ def render_record(directory, *, output_root=None, render_id=None, dpi=160,
     config = {"source": str(root), "source_manifest_sha256": source_sha,
               "render_id": render_id, "dpi": dpi, "format": image_format,
               "name_contains": name_contains, "colormap": "RdBu_r",
-              "normalization": "shared symmetric linear range per before/after pair",
-              "display": "imshow nearest; image resolution does not change source tensors"}
+              "normalizations": modes, "symlog_linthresh_ratio": symlog_linthresh_ratio,
+              "normalization": TITLES[modes[0]],
+              "display": "imshow nearest; source tensors unchanged; statistics in original gradient units"}
     (output / "render_config.yaml").write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
     manifest = {"schema": "lora-gradient-heatmap-v1", "status": "rendering",
                 "configuration": config, "plots": []}
@@ -65,32 +71,48 @@ def render_record(directory, *, output_root=None, render_id=None, dpi=160,
             for index, name in enumerate(names):
                 arrays = {stage: handles[stage].get_tensor(name) if stages[stage][name]["status"] != "missing"
                           else None for stage in ("before", "after")}
-                peak = max([float(np.abs(value).max()) for value in arrays.values() if value is not None] or [0.])
-                limit = peak if peak else 1.
-                norm = Normalize(vmin=-limit, vmax=limit)
-                fig, axes = plt.subplots(1, 2, figsize=(12, 4.3), layout="constrained")
-                try:
-                    for axis, stage in zip(axes, ("before", "after")):
-                        value, entry = arrays[stage], stages[stage][name]
-                        axis.set_title("%s | step %s | %s" % (stage, record["stages"][stage]["global_step"], entry["status"]))
-                        if value is None:
-                            axis.text(.5, .5, "No gradient observed\n(not a zero matrix)", ha="center", va="center", transform=axis.transAxes)
-                        else:
-                            axis.imshow(value, cmap="RdBu_r", norm=norm, aspect="auto", interpolation="nearest")
-                        axis.set_xlabel("column index")
-                        axis.set_ylabel("row index")
-                    fig.suptitle(name + "\nshape=%s; full signed FP32 gradients" % stages["before"][name]["shape"], fontsize=8)
-                    scalar = matplotlib.cm.ScalarMappable(norm=norm, cmap="RdBu_r")
-                    fig.colorbar(scalar, ax=list(axes), label="gradient (shared scale)", shrink=.85, format="%.2e")
-                    matrix = "A" if ".lora_A." in name else "B"
-                    filename = "%04d-lora_%s-%s.%s" % (index, matrix, hashlib.sha256(name.encode()).hexdigest()[:12], image_format)
-                    fig.savefig(output / filename, dpi=dpi)
-                finally:
-                    plt.close(fig)
-                manifest["plots"].append({"parameter": name, "file": filename,
-                    "sha256": sha256(output / filename), "shape": stages["before"][name]["shape"],
-                    "vmin": -limit, "vmax": limit, "actual_max_abs": peak,
+                statistics = {stage: gradient_statistics(value) for stage, value in arrays.items()}
+                variants = {}
+                matrix = "A" if ".lora_A." in name else "B"
+                stem = "%04d-lora_%s-%s" % (index, matrix, hashlib.sha256(name.encode()).hexdigest()[:12])
+                for mode in modes:
+                    displayed, norm, mapping = display_mapping(arrays, mode, symlog_linthresh_ratio)
+                    filename = stem + ("" if modes == ["shared-linear"] else "--" + mode) + "." + image_format
+                    fig, axes = plt.subplots(1, 2, figsize=(12, 4.8), layout="constrained")
+                    try:
+                        for axis, stage in zip(axes, ("before", "after")):
+                            value, entry, stats = displayed[stage], stages[stage][name], statistics[stage]
+                            title = "%s | step %s | %s" % (stage, record["stages"][stage]["global_step"], entry["status"])
+                            if stats is not None:
+                                title += "\nraw max|g|=%.3e; RMS=%.3e" % (stats["max_abs"], stats["rms"])
+                            axis.set_title(title, fontsize=10)
+                            if value is None:
+                                axis.text(.5, .5, "No gradient observed\n(not a zero matrix)", ha="center", va="center", transform=axis.transAxes)
+                            else:
+                                axis.imshow(value, cmap="RdBu_r", norm=norm, aspect="auto", interpolation="nearest")
+                            axis.set_xlabel("column index")
+                            axis.set_ylabel("row index")
+                        fig.suptitle(name + "\nshape=%s; %s" % (stages["before"][name]["shape"], TITLES[mode]), fontsize=8)
+                        scalar = matplotlib.cm.ScalarMappable(norm=norm, cmap="RdBu_r")
+                        label = {"shared-linear": "gradient (shared linear)",
+                                 "shared-symlog": "gradient (shared symlog; threshold %.2e)" % (mapping["linthresh"] or 0),
+                                 "independent-linear": "g / max|g| (each panel scaled separately)"}[mode]
+                        fig.colorbar(scalar, ax=list(axes), label=label, shrink=.82, format="%.2e", ticks=mapping.get("ticks"))
+                        save_options = {"pil_kwargs": {"compress_level": 3}} if image_format == "png" else {}
+                        fig.savefig(output / filename, dpi=dpi, **save_options)
+                    finally:
+                        plt.close(fig)
+                    variants[mode] = dict(mapping, file=filename, sha256=sha256(output / filename))
+                primary = variants[modes[0]]
+                manifest["plots"].append({"parameter": name, "file": primary["file"],
+                    "sha256": primary["sha256"], "shape": stages["before"][name]["shape"],
+                    "vmin": primary["vmin"], "vmax": primary["vmax"],
+                    "actual_max_abs": primary["actual_max_abs"], "variants": variants,
+                    "statistics": statistics,
                     "statuses": {stage: stages[stage][name]["status"] for stage in arrays}})
+                if (index + 1) % 24 == 0 or index + 1 == len(names):
+                    write_json(output / "manifest.json", manifest)
+                    print("Rendered %s/%s parameters (%s modes)" % (index + 1, len(names), len(modes)), flush=True)
         if sha256(root / "manifest.json") != source_sha:
             raise ValueError("Gradient source changed during rendering")
         for stage in paths:
@@ -113,9 +135,15 @@ def main():
     parser.add_argument("--dpi", type=int, default=160)
     parser.add_argument("--name-contains")
     parser.add_argument("--format", choices=("png", "pdf", "svg"), default="png")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--normalization", nargs="+", choices=MODES)
+    group.add_argument("--all-normalizations", action="store_true")
+    parser.add_argument("--symlog-linthresh-ratio", type=float, default=1e-4)
     args = parser.parse_args()
     print(render_record(args.record_dir, output_root=args.output_root, render_id=args.render_id,
-                        dpi=args.dpi, name_contains=args.name_contains, image_format=args.format))
+                        dpi=args.dpi, name_contains=args.name_contains, image_format=args.format,
+                        normalizations=MODES if args.all_normalizations else args.normalization,
+                        symlog_linthresh_ratio=args.symlog_linthresh_ratio))
 
 
 if __name__ == "__main__":

@@ -79,3 +79,7 @@ CUDA_VISIBLE_DEVICES='' PYTHONDONTWRITEBYTECODE=1 /home/linruikang/data/envs/Qwe
 在 885 上运行 smoke 时，仍遵守该主机的本地规则：未经用户明确授权，不使用物理 GPU 0。此规则不属于共享代码的 GPU 选择策略。
 
 所有 GPU 进程启动前，必须按实验配置显式选择物理 GPU 编号或 UUID，核实物理编号、UUID 与 PCI 身份，并确认启动器和子进程继承同一选择。应用代码不内置主机特定的 GPU 白名单或禁用编号，也不得默认枚举全部设备或静默回退。进程内逻辑 cuda:0 可能对应任一显式选择的物理 GPU，不能仅凭逻辑编号判断。
+
+## 梯度多色标 CPU 验证
+
+smoke/scripts/test_gradient_scales.py 验证符号、零点、共用范围、独立归一化、原始统计、不改源矩阵、全零与缺失区分、非法参数拒绝、三模式 PNG、旧版 manifest 兼容及图片路径约束。使用 --record 指向已存在的完整 toy 梯度记录，--output 指向全新的外部 smoke 输出目录；依赖与独立绘图相同，不导入 torch、不使用 GPU。报告见 smoke/reports/gradient-scales-20261203.md。

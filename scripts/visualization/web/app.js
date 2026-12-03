@@ -2,22 +2,29 @@
 const $ = (id) => document.getElementById(id);
 let catalog, filtered = [], currentImage = -1, searchTimer;
 const query = new URLSearchParams(window.location.search);
-const state = {task: query.get('task') || 'motion', layer: query.get('layer') || 'all', module: query.get('module') || 'all', factor: query.get('factor') || 'all', q: query.get('q') || '', page: Math.max(1, Number(query.get('page')) || 1), size: [6,12,24].includes(Number(query.get('size'))) ? Number(query.get('size')) : 6, layout: query.get('layout') === 'grid' ? 'grid' : 'wide'};
+const state = {task: query.get('task') || 'motion', layer: query.get('layer') || 'all', module: query.get('module') || 'all', factor: query.get('factor') || 'all', q: query.get('q') || '', norm: query.get('norm') || '', page: Math.max(1, Number(query.get('page')) || 1), size: [6,12,24].includes(Number(query.get('size'))) ? Number(query.get('size')) : 6, layout: query.get('layout') === 'grid' ? 'grid' : 'wide'};
 const number = (n) => new Intl.NumberFormat('en-US').format(n);
-const value = (n) => typeof n === 'number' ? (n === 0 ? '0' : Number(n.toPrecision(4)).toString()) : '—';
+const value = (n) => typeof n === 'number' && Number.isFinite(n) ? (n === 0 ? '0' : n.toExponential(3)) : '—';
 function element(tag, className, text) { const e = document.createElement(tag); if (className) e.className = className; if (text !== undefined) e.textContent = text; return e; }
 function layerText(p) { return p.layer === null ? '其他层' : 'Layer ' + String(p.layer).padStart(2, '0'); }
 function title(p) { return layerText(p) + ' · ' + p.module; }
+function selectedVariant(p) { return p.variants ? p.variants[state.norm] : {url:p.url, file:p.filename, vmin:p.vmin, vmax:p.vmax, shared:true}; }
+function selectedMode() { return catalog.normalizations.find((m) => m.id === state.norm); }
+function scaleText(v) {
+  const range = '色标 ' + value(v.vmin) + ' … ' + value(v.vmax);
+  if (state.norm === 'independent-linear') return '各自 g / max|g| · 颜色仅比较结构';
+  return range + (state.norm === 'shared-symlog' ? ' · 对数阈值 ' + value(v.linthresh) : ' · 前后共用');
+}
 function updateQuery() {
   const params = new URLSearchParams();
-  ['task','layer','module','factor','q','page','size','layout'].forEach((k) => {
+  ['task','layer','module','factor','q','norm','page','size','layout'].forEach((k) => {
     if (state[k] !== '' && (state[k] !== 'all' || k === 'task')) params.set(k, String(state[k]));
   });
   window.history.replaceState(null, '', '?' + params.toString());
 }
 function addOptions(select, values, label) { values.forEach((v) => { const o = document.createElement('option'); o.value = String(v); o.textContent = label(v); select.append(o); }); }
 function reset() { state.layer = state.module = state.factor = 'all'; state.q = ''; state.page = 1; syncInputs(); render(); }
-function syncInputs() { $('layer').value = state.layer; $('module').value = state.module; $('factor').value = state.factor; $('search').value = state.q; $('page-size').value = String(state.size); }
+function syncInputs() { $('layer').value = state.layer; $('module').value = state.module; $('factor').value = state.factor; $('search').value = state.q; $('page-size').value = String(state.size); $('normalization').value = state.norm; $('viewer-normalization').value = state.norm; }
 function buildTasks() {
   const list = [{id:'all', label:'全部任务', count:catalog.plot_count}].concat(catalog.tasks);
   list.forEach((task) => {
@@ -27,19 +34,42 @@ function buildTasks() {
     $('tasks').append(button);
   });
 }
+function statisticsPanel(p) {
+  const container = element('div', 'raw-statistics');
+  const stats = p.statistics || {};
+  if (!stats.before && !stats.after) { container.append(element('p', 'stats-note', '这份旧绘图未记录统计值。')); return container; }
+  const table = element('table', 'stats-table');
+  table.append(element('caption', '', '原始梯度统计 · 不随显示模式改变'));
+  const head = element('thead'), row = element('tr');
+  ['阶段', 'max |g|', 'RMS', 'P99 |g|'].forEach((label) => { const cell = element('th', '', label); cell.scope = 'col'; row.append(cell); });
+  head.append(row); table.append(head);
+  const body = element('tbody');
+  ['before', 'after'].forEach((stage) => {
+    const item = stats[stage], line = element('tr');
+    const heading = element('th', '', stage); heading.scope = 'row'; line.append(heading);
+    ['max_abs','rms','abs_p99'].forEach((key) => line.append(element('td', '', value(item && item[key]))));
+    body.append(line);
+  });
+  table.append(body); container.append(table);
+  if (stats.before && stats.after) {
+    const ratio = stats.before.rms > 0 ? 'after / before RMS = ' + (stats.after.rms / stats.before.rms * 100).toPrecision(4) + '%' : (stats.after.rms === 0 ? 'before / after RMS 均为 0' : 'before RMS 为 0，比例不定义');
+    container.append(element('p', 'stats-note', ratio + ' · P99：99% 元素的绝对值不超过该值'));
+  }
+  return container;
+}
 function makeCard(p, index) {
-  const card = element('article', 'card');
+  const v = selectedVariant(p), card = element('article', 'card');
   const head = element('div', 'card-head'), left = element('div', 'card-title-row');
   left.append(element('span', 'factor-tag' + (p.factor === 'B' ? ' b' : ''), 'LoRA-' + p.factor), element('h3', '', title(p)));
   head.append(left, element('span', 'task-tag', p.task.toUpperCase()));
   const parameter = element('p', 'parameter-name', p.parameter);
   const button = element('button', 'image-button'); button.type = 'button'; button.setAttribute('aria-label', '放大 ' + p.task + ' ' + title(p) + ' LoRA-' + p.factor);
-  const img = document.createElement('img'); img.src = p.url; img.alt = p.task + ' ' + p.parameter + ' 的 before 与 after 梯度对照'; img.loading = 'lazy'; img.decoding = 'async'; img.width = 1920; img.height = 688;
+  const img = document.createElement('img'); img.src = v.url; img.alt = p.task + ' ' + p.parameter + ' 的 before 与 after 梯度对照，' + selectedMode().label; img.loading = 'lazy'; img.decoding = 'async'; img.width = 1920; img.height = p.variants ? 768 : 688;
   button.append(img); button.addEventListener('click', () => openViewer(index));
   const footer = element('div', 'card-footer'), meta = element('div', 'metadata');
-  meta.append(element('span', '', p.shape.join(' × ')), element('span', '', '色标 ' + value(p.vmin) + ' … ' + value(p.vmax)), element('span', '', 'before / after'));
-  const original = element('a', '', '原图 ↗'); original.href = p.url; original.target = '_blank'; original.rel = 'noopener';
-  footer.append(meta, original); card.append(head, parameter, button, footer); return card;
+  meta.append(element('span', '', p.shape.join(' × ')), element('span', '', scaleText(v)));
+  const original = element('a', '', '原图 ↗'); original.href = v.url; original.target = '_blank'; original.rel = 'noopener';
+  footer.append(meta, original); card.append(head, parameter, button, statisticsPanel(p), footer); return card;
 }
 function render() {
   filtered = catalog.plots.filter((p) => (state.task === 'all' || p.task === state.task) && (state.layer === 'all' || String(p.layer) === state.layer) && (state.module === 'all' || p.module === state.module) && (state.factor === 'all' || p.factor === state.factor) && p.parameter.toLowerCase().includes(state.q.trim().toLowerCase()));
@@ -58,29 +88,38 @@ function render() {
   $('page-label').textContent = state.page + ' / ' + pages;
   $('previous').disabled = state.page <= 1; $('next').disabled = state.page >= pages;
   $('empty').hidden = filtered.length !== 0;
+  $('mode-description').textContent = selectedMode().description;
+  $('mode-description').classList.toggle('structure-warning', state.norm === 'independent-linear');
+  $('scale-note').textContent = selectedMode().description + ' 跨参数或任务时，请同时查看各图色标范围及原始统计值。';
+  $('normalization').value = state.norm; $('viewer-normalization').value = state.norm;
   updateQuery();
 }
 function changePage(delta) { state.page += delta; render(); document.querySelector('.browser-panel').scrollIntoView({behavior:'smooth', block:'start'}); }
 function openViewer(index) {
   currentImage = index;
   const p = filtered[index]; if (!p) return;
+  const v = selectedVariant(p);
   $('viewer-position').textContent = p.task.toUpperCase() + ' / ' + (index + 1) + ' OF ' + number(filtered.length);
   $('viewer-title').textContent = title(p) + ' · LoRA-' + p.factor;
   $('viewer-parameter').textContent = p.parameter;
-  $('viewer-image').src = p.url; $('viewer-image').alt = p.parameter + ' before 与 after 对照';
-  $('original').href = p.url; $('download').href = p.url; $('download').download = p.task + '-' + p.filename;
-  $('viewer-meta').textContent = '矩阵 ' + p.shape.join(' × ') + ' · 共用色标 ' + value(p.vmin) + ' … ' + value(p.vmax) + ' · before: ' + p.statuses.before + ' / after: ' + p.statuses.after;
+  $('viewer-image').src = v.url; $('viewer-image').alt = p.parameter + ' before 与 after 对照，' + selectedMode().label;
+  $('original').href = v.url; $('download').href = v.url; $('download').download = p.task + '-' + v.file;
+  $('viewer-meta').textContent = selectedMode().description + ' ' + scaleText(v) + ' · before: ' + p.statuses.before + ' / after: ' + p.statuses.after;
+  $('viewer-statistics').replaceChildren(statisticsPanel(p));
   $('viewer-previous').disabled = index === 0; $('viewer-next').disabled = index >= filtered.length - 1;
   $('zoom').value = '100'; setZoom();
   if (!$('viewer').open) $('viewer').showModal();
   document.querySelector('.viewer-image-wrap').scrollTo(0, 0);
 }
+function setNormalization(mode) { state.norm = mode; const wasOpen = $('viewer').open; render(); if (wasOpen) openViewer(currentImage); }
 function setZoom() { $('viewer-image').style.width = $('zoom').value + '%'; $('zoom-value').textContent = $('zoom').value + '%'; }
 function stepImage(delta) { const n = currentImage + delta; if (n >= 0 && n < filtered.length) openViewer(n); }
 async function boot() {
   try {
     const response = await fetch('/api/catalog'); if (!response.ok) throw new Error('索引请求失败：' + response.status);
     catalog = await response.json();
+    catalog.normalizations = catalog.normalizations || [{id:'shared-linear',label:'共用线性色标 · 看量级',description:'前后共用原始梯度线性色标；小梯度可能接近白色。'}];
+    if (!catalog.normalizations.some((m) => m.id === state.norm)) state.norm = catalog.default_normalization || catalog.normalizations[0].id;
     if (state.task !== 'all' && !catalog.tasks.some((t) => t.id === state.task)) state.task = catalog.tasks[0].id;
     if (state.layer !== 'all' && !catalog.layers.map(String).includes(state.layer)) state.layer = 'all';
     if (state.module !== 'all' && !catalog.modules.includes(state.module)) state.module = 'all';
@@ -89,6 +128,7 @@ async function boot() {
     $('experiment').textContent = catalog.experiment; $('run').textContent = catalog.run; $('root').textContent = catalog.root;
     addOptions($('layer'), catalog.layers, (v) => 'Layer ' + String(v).padStart(2, '0'));
     addOptions($('module'), catalog.modules, (v) => v);
+    ['normalization','viewer-normalization'].forEach((id) => { addOptions($(id), catalog.normalizations.map((m) => m.id), (v) => catalog.normalizations.find((m) => m.id === v).label); $(id).addEventListener('change', () => setNormalization($(id).value)); });
     buildTasks(); syncInputs(); render();
     $('filters').addEventListener('submit', (event) => event.preventDefault());
     ['layer','module','factor'].forEach((id) => $(id).addEventListener('change', () => { state[id] = $(id).value; state.page = 1; render(); }));
@@ -100,7 +140,7 @@ async function boot() {
     $('close-viewer').addEventListener('click', () => $('viewer').close());
     $('viewer').addEventListener('click', (event) => { if (event.target === $('viewer')) { const rect = $('viewer').getBoundingClientRect(); if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) $('viewer').close(); } });
     $('viewer-previous').addEventListener('click', () => stepImage(-1)); $('viewer-next').addEventListener('click', () => stepImage(1)); $('zoom').addEventListener('input', setZoom);
-    document.addEventListener('keydown', (event) => { if ($('viewer').open && event.target.tagName !== 'INPUT') { if (event.key === 'ArrowRight') { event.preventDefault(); stepImage(1); } if (event.key === 'ArrowLeft') { event.preventDefault(); stepImage(-1); } } });
+    document.addEventListener('keydown', (event) => { if ($('viewer').open && !['INPUT','SELECT'].includes(event.target.tagName)) { if (event.key === 'ArrowRight') { event.preventDefault(); stepImage(1); } if (event.key === 'ArrowLeft') { event.preventDefault(); stepImage(-1); } } });
   } catch (error) { $('task-title').textContent = '索引加载失败'; $('error').hidden = false; $('error').textContent = error.message; $('result-count').textContent = '无法读取图片，请检查服务日志。'; }
 }
 boot();
