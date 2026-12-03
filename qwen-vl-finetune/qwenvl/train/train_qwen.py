@@ -111,6 +111,10 @@ def train(attn_implementation="flash_attention_2"):
         raise ValueError("lora_init_seed must be nonnegative")
     if training_args.gradient_record and not training_args.lora_enable:
         raise ValueError("gradient_record requires LoRA training")
+    if training_args.lora_parameter_record and not training_args.gradient_record:
+        raise ValueError("lora_parameter_record requires gradient_record")
+    if training_args.lora_parameter_record and not training_args.lora_enable:
+        raise ValueError("lora_parameter_record requires LoRA training")
     local_rank = training_args.local_rank
     monitoring_callback = configure_swanlab_monitoring(training_args, _training_gpu_selection)
     resume = training_args.resume_checkpoint_path
@@ -284,6 +288,7 @@ def train(attn_implementation="flash_attention_2"):
         processor.save_pretrained(str(final_output))
         summary = {
             "gradient_record": gradient_record_path,
+            "lora_parameter_record": training_args.lora_parameter_record,
             "global_step": trainer.state.global_step,
             "epoch": trainer.state.epoch,
             "train_samples": len(data_module["train_dataset"]),

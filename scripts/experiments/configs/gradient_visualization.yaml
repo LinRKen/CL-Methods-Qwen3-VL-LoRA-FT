@@ -10,5 +10,6 @@ tune:
     data_seed: 42
     seed: 42
     gradient_record: true
+    lora_parameter_record: true
   run:
     gpu_groups: [[2, 3]]

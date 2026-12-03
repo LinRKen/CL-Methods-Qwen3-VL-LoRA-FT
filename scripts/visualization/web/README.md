@@ -8,6 +8,7 @@ Run from the repository root on the machine storing the heatmaps:
 ~~~bash
 CUDA_VISIBLE_DEVICES='' python3 -B scripts/visualization/web/server.py \
   --heatmap-run-dir '/absolute/path/heatmaps/<experiment>/<tune-run>' \
+  --parameter-difference-run-dir '/absolute/path/parameter-differences/<experiment>/<tune-run>' \
   --port 18766
 ~~~
 
@@ -66,42 +67,44 @@ Runtime PID and log files belong in the external visualization/web directory,
 not in the source tree. Stop only the process whose saved PID and command match
 this server and selected experiment. Existing training records are read-only.
 
-## Comparison and gradient difference
+## Gradient comparison and parameter difference
 
-The independent "展示内容" selector sits next to "显示模式" and is also available
-in the image viewer. The default remains before/after comparison. Both selectors
-persist in the URL (view=comparison or view=difference, plus norm) and preserve
-filters, page and the other selection.
+The independent “展示内容” selector sits next to “显示模式” and is also available
+in the image viewer. The default is the before/after gradient comparison. When a
+matching parameter render root is supplied, the second option is final − step1 LoRA
+parameter difference. Both selectors persist in the URL and keep filters, page and
+the other selection.
 
-Render the difference images separately, reusing the existing comparison images:
+Render parameter differences separately from the existing gradient comparison:
 
 ~~~bash
-CUDA_VISIBLE_DEVICES='' python scripts/visualization/render_gradients.py \
-  --record-dir '/absolute/path/gradient-records/<experiment>/<tune-run>/<job>' \
-  --output-root '/absolute/path/difference-heatmaps' --view difference --all-normalizations
+CUDA_VISIBLE_DEVICES='' python scripts/visualization/render_gradients.py --record-dir '/absolute/path/gradient-records/<experiment>/<tune-run>/<job>' --output-root '/absolute/path/parameter-differences' --view parameter-difference --all-normalizations
 ~~~
 
 Start the gallery with the existing --heatmap-run-dir and the matching
---difference-run-dir '/absolute/path/difference-heatmaps/<experiment>/<tune-run>'.
-Both roots must have identical tasks, parameter names/shapes/statuses and gradient
-source manifest hashes. Incomplete or mismatched supplements fail before listening.
-Without the optional difference root, older comparison-only galleries still work.
+--parameter-difference-run-dir '/absolute/path/parameter-differences/<experiment>/<tune-run>'.
+Each task directory must contain exactly one completed render manifest. Both roots must
+refer to the same experiment/run and task set; per-task source-record SHA-256, parameter
+names and shapes are checked before the second option is exposed. An old tune without
+step1 parameter snapshots cannot be combined with a new final adapter. Without the
+optional parameter root, comparison-only galleries continue to work.
 
-Difference means elementwise raw G_after - G_before, then display mapping:
+The trainer saves full LoRA A/B weights immediately after the first successful
+optimizer update (step1) and at training end (final). It computes raw
+ΔW = final − step1 before display mapping:
 
-- shared-symlog: symmetric-log range based on max(abs(delta)); raw difference units.
-- independent-linear: delta / max(abs(delta)) on [-1,1], structure only.
-- shared-linear: symmetric linear range based on max(abs(delta)); raw difference units.
+- shared-symlog: symmetric-log color mapping based on max(abs(ΔW)); values stay in original parameter units.
+- independent-linear: ΔW / max(abs(ΔW)) on [-1,1], structure only.
+- shared-linear: symmetric linear mapping based on max(abs(ΔW)); compares absolute parameter-change magnitudes.
 
-No independently normalized panels are subtracted. Positive/negative colors mean
-an increase/decrease in the signed gradient, not its absolute magnitude. When either
-stage is missing the difference is unavailable, not a zero matrix. All-zero
-differences remain zero. Difference raw max/RMS/P99 are shown alongside the original
-before/after statistics. Each parameter/task keeps its own color range.
+The colorbar preserves the sign of the change; positive means a parameter increased,
+negative means it decreased. Parameter snapshots and rendered differences must come
+from the same successful tune. Older gradient-only records do not provide this view.
+Image and download links follow both selections.
 
-Image and download links follow both selections. Images use public, max-age=86400
-for the public site; catalog remains application/json with no-cache, suitable for
-Cloudflare edge Brotli. Raw tensors, datasets and unlisted files are not served.
+Images use public, max-age=86400 for the public site; catalog remains application/json
+with no-cache, suitable for Cloudflare edge Brotli. Raw tensors, datasets and unlisted
+files are not served.
 
 ## Frontend updates and browser/CDN caches
 

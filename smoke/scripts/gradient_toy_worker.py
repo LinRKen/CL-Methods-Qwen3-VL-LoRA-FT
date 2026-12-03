@@ -17,7 +17,7 @@ from qwenvl.train.argument import TrainingArguments
 from qwenvl.train.gradient_batch import METADATA, rng_state, restore_rng
 from qwenvl.train.gradient_init import lora_parameters, randomize_lora_ab
 from qwenvl.train.gradient_io import write_json
-from qwenvl.train.gradient_record import validate_record
+from qwenvl.train.gradient_record import validate_record, validate_parameter_snapshots
 from qwenvl.train.gradient_state import digest_state
 from qwenvl.train.gradient_trainer import GradientRecordingTrainer
 
@@ -105,7 +105,8 @@ def main():
         report_to=[], disable_tqdm=True, seed=42, data_seed=74,
         ddp_find_unused_parameters=args.extra,
         deepspeed=args.deepspeed, gradient_record_dir=str(output / 'record'),
-        gradient_heatmap_root=str(output / 'heatmaps'), run_name='smoke/toy/probe')
+        gradient_heatmap_root=str(output / 'heatmaps'), lora_parameter_record=True,
+        run_name='smoke/toy/probe')
     set_seed(16)
     model = ToyModel(args.dropout, args.extra)
     randomize_lora_ab(model, 42)
@@ -133,6 +134,12 @@ def main():
               'max_grad_norm': .01, 'state_restored': True, 'checks': []}
     if trainer.is_world_process_zero():
         _, manifest, stage_maps, paths = validate_record(record)
+        _, snapshot_manifest, parameter_maps, parameter_paths = validate_parameter_snapshots(record, manifest)
+        assert snapshot_manifest['stages']['step1']['global_step'] == 1
+        assert snapshot_manifest['stages']['final']['global_step'] == args.steps
+        final_parameters = load_file(str(parameter_paths['final']))
+        for name in parameter_maps['final']:
+            torch.testing.assert_close(final_parameters[parameter_maps['final'][name]['tensor_key']], final[name], rtol=0, atol=0)
         oracles = [torch.load(output / ('oracle-rank-%d.pt' % r), weights_only=False)
                    for r in range(training.world_size)]
         for stage in ('before', 'after'):
@@ -148,12 +155,29 @@ def main():
                     assert list(actual[name].shape) == list(expected.shape)
                 report['checks'].append(stage + ':' + name)
         assert manifest['stages']['before']['global_step'] == 0
+        report['parameter_snapshots_complete'] = True
+        report['final_snapshot_matches_trained_model'] = True
         assert manifest['final_global_step'] == args.steps
         assert any(not torch.equal(initial[k], final[k]) for k in initial)
         report['record'] = record
         report['valid_record'] = True
     if args.control:
-        # A second real Trainer must produce identical updates without recording.
+        # A one-step ordinary Trainer is an independent oracle for the saved step1 matrices.
+        first_args = copy.deepcopy(training)
+        first_args.output_dir = str(output / 'control-step1')
+        first_args.max_steps = 1
+        set_seed(16)
+        first_model = ToyModel(args.dropout, args.extra)
+        randomize_lora_ab(first_model, 42)
+        first_trainer = Trainer(model=first_model, args=first_args,
+            train_dataset=ToyData(args.size, metadata=False), data_collator=default_data_collator)
+        first_trainer.train()
+        if trainer.is_world_process_zero():
+            first_snapshot = load_file(str(parameter_paths['step1']))
+            for name, parameter in lora_parameters(first_model):
+                entry = parameter_maps['step1'][name]
+                torch.testing.assert_close(first_snapshot[entry['tensor_key']], parameter.detach().float().cpu(), rtol=0, atol=0)
+        # A second full-length ordinary Trainer must produce identical updates without recording.
         control_args = copy.deepcopy(training)
         control_args.output_dir = str(output / 'control')
         set_seed(16)
@@ -166,6 +190,7 @@ def main():
         for name in final:
             torch.testing.assert_close(final[name], control_final[name], rtol=0, atol=0)
         report['control_weights_exact'] = True
+        report['step1_snapshot_matches_one_step_oracle'] = True
     if trainer.is_world_process_zero():
         write_json(output / 'verification.json', report)
         print(json.dumps(report), flush=True)

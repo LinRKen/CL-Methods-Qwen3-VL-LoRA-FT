@@ -8,14 +8,14 @@ const value = (n) => typeof n === 'number' && Number.isFinite(n) ? (n === 0 ? '0
 function element(tag, className, text) { const e = document.createElement(tag); if (className) e.className = className; if (text !== undefined) e.textContent = text; return e; }
 function layerText(p) { return p.layer === null ? '其他层' : 'Layer ' + String(p.layer).padStart(2, '0'); }
 function title(p) { return layerText(p) + ' · ' + p.module; }
-function selectedVariant(p) { if (state.view === 'difference') return p.differences[state.norm]; return p.variants ? p.variants[state.norm] : {url:p.url, file:p.filename, vmin:p.vmin, vmax:p.vmax, shared:true}; }
+function selectedVariant(p) { if (state.view === 'parameter-difference') return p.parameter_differences[state.norm]; return p.variants ? p.variants[state.norm] : {url:p.url, file:p.filename, vmin:p.vmin, vmax:p.vmax, shared:true}; }
 function selectedMode() { return catalog.normalizations.find((m) => m.id === state.norm); }
-function viewDescription() { return state.view === 'difference' ? 'after − before 梯度差值' : 'before 与 after 梯度对照'; }
-function modeDescription() { const mode = selectedMode(); return state.view === 'difference' ? mode.difference_description : mode.description; }
+function viewDescription() { return state.view === 'parameter-difference' ? 'final − step1 LoRA 参数差值' : 'before / after 梯度对照'; }
+function modeDescription() { const mode = selectedMode(); return state.view === 'parameter-difference' ? mode.parameter_difference_description : mode.description; }
 function scaleText(v) {
   const range = '色标 ' + value(v.vmin) + ' … ' + value(v.vmax);
-  if (state.norm === 'independent-linear') return state.view === 'difference' ? 'ΔG / max|ΔG| · 颜色仅比较差值结构' : '各自 g / max|g| · 颜色仅比较结构';
-  return range + (state.norm === 'shared-symlog' ? ' · 对数阈值 ' + value(v.linthresh) : (state.view === 'difference' ? ' · 原始差值' : ' · 前后共用'));
+  if (state.norm === 'independent-linear') return state.view === 'parameter-difference' ? 'ΔW / max|ΔW| · 颜色仅比较差值结构' : '各自 g / max|g| · 颜色仅比较结构';
+  return range + (state.norm === 'shared-symlog' ? ' · 对数阈值 ' + value(v.linthresh) : (state.view === 'parameter-difference' ? ' · 原始参数差值' : ' · 前后共用'));
 }
 function updateQuery() {
   const params = new URLSearchParams();
@@ -38,22 +38,26 @@ function buildTasks() {
 }
 function statisticsPanel(p) {
   const container = element('div', 'raw-statistics');
-  const stats = p.statistics || {};
-  if (!stats.before && !stats.after) { container.append(element('p', 'stats-note', '这份旧绘图未记录统计值。')); return container; }
+  const parameterView = state.view === 'parameter-difference';
+  const stats = parameterView ? (p.parameter_statistics || {}) : (p.statistics || {});
+  if (!stats.before && !stats.after && !stats.step1 && !stats.final) { container.append(element('p', 'stats-note', '这份旧绘图未记录统计值。')); return container; }
   const table = element('table', 'stats-table');
-  table.append(element('caption', '', '原始梯度统计 · 不随显示模式改变'));
+  const symbol = parameterView ? 'W' : 'g';
+  table.append(element('caption', '', parameterView ? '原始 LoRA 参数统计 · 不随显示模式改变' : '原始梯度统计 · 不随显示模式改变'));
   const head = element('thead'), row = element('tr');
-  ['阶段', 'max |g|', 'RMS', 'P99 |g|'].forEach((label) => { const cell = element('th', '', label); cell.scope = 'col'; row.append(cell); });
+  ['阶段', 'max |' + symbol + '|', 'RMS', 'P99 |' + symbol + '|'].forEach((label) => { const cell = element('th', '', label); cell.scope = 'col'; row.append(cell); });
   head.append(row); table.append(head);
   const body = element('tbody');
-  (state.view === 'difference' ? ['before', 'after', 'difference'] : ['before', 'after']).forEach((stage) => {
+  const keys = parameterView ? ['step1', 'final', 'difference'] : ['before', 'after'];
+  keys.forEach((stage) => {
     const item = stats[stage], line = element('tr');
-    const heading = element('th', '', stage === 'difference' ? 'after − before' : stage); heading.scope = 'row'; line.append(heading);
+    const labels = {step1:'step 1 后', final:'训练结束', difference:'final − step1'};
+    const heading = element('th', '', labels[stage] || stage); heading.scope = 'row'; line.append(heading);
     ['max_abs','rms','abs_p99'].forEach((key) => line.append(element('td', '', value(item && item[key]))));
     body.append(line);
   });
   table.append(body); container.append(table);
-  if (stats.before && stats.after) {
+  if (!parameterView && stats.before && stats.after) {
     const ratio = stats.before.rms > 0 ? 'after / before RMS = ' + (stats.after.rms / stats.before.rms * 100).toPrecision(4) + '%' : (stats.after.rms === 0 ? 'before / after RMS 均为 0' : 'before RMS 为 0，比例不定义');
     container.append(element('p', 'stats-note', ratio + ' · P99：99% 元素的绝对值不超过该值'));
   }
@@ -85,17 +89,23 @@ function render() {
   document.querySelectorAll('.task-button').forEach((e) => { const active = e.dataset.task === state.task; e.classList.toggle('active', active); if (active) e.setAttribute('aria-current', 'true'); else e.removeAttribute('aria-current'); });
   const task = catalog.tasks.find((t) => t.id === state.task);
   $('task-title').textContent = task ? task.label : '全部任务';
+  $('page-title').textContent = state.view === 'parameter-difference' ? 'LoRA 参数变化' : 'LoRA 梯度对照';
+  $('page-description').textContent = state.view === 'parameter-difference' ? '同一次 tune：比较第一次 optimizer 更新后的 A / B 权重与训练结束权重。' : '同一 effective batch，观察训练前后的 A / B 梯度变化。';
   $('manifest-link').href = task ? task.manifest_url : '/api/catalog';
-  $('result-count').textContent = '共 ' + number(filtered.length) + ' 个参数对照' + (filtered.length ? ' · 显示 ' + (start + 1) + '–' + Math.min(start + state.size, filtered.length) : '');
+  $('result-count').textContent = '共 ' + number(filtered.length) + (state.view === 'parameter-difference' ? ' 个参数差值' : ' 个梯度对照') + (filtered.length ? ' · 显示 ' + (start + 1) + '–' + Math.min(start + state.size, filtered.length) : '');
   $('page-label').textContent = state.page + ' / ' + pages;
   $('previous').disabled = state.page <= 1; $('next').disabled = state.page >= pages;
   $('empty').hidden = filtered.length !== 0;
   $('mode-description').textContent = modeDescription();
   $('mode-description').classList.toggle('structure-warning', state.norm === 'independent-linear');
   $('scale-note').textContent = modeDescription() + ' 跨参数或任务时，请同时查看各图色标范围及原始统计值。';
+  const parameterView = state.view === 'parameter-difference';
+  $('legend-negative').textContent = parameterView ? '参数减小' : '负梯度';
+  $('legend-positive').textContent = parameterView ? '参数增大' : '正梯度';
+  $('legend-description').textContent = parameterView ? '差值 = 训练结束权重 − 首次成功更新后权重。比较大小请查看原始 ΔW 的 RMS 和 max |ΔW|。' : '可切换对称对数、独立归一化或线性色标。比较绝对大小时，请查看原始 RMS 和 max |g|。';
   $('normalization').value = state.norm; $('viewer-normalization').value = state.norm;
   $('view').value = state.view; $('viewer-view').value = state.view;
-  $('manifest-link').href = task && state.view === 'difference' ? '/api/manifests/difference/' + task.id : $('manifest-link').href;
+  $('manifest-link').href = task ? (state.view === 'parameter-difference' ? '/api/manifests/parameter-difference/' : '/api/manifests/') + task.id : '/api/catalog';
   updateQuery();
 }
 function changePage(delta) { state.page += delta; render(); document.querySelector('.browser-panel').scrollIntoView({behavior:'smooth', block:'start'}); }
@@ -104,11 +114,11 @@ function openViewer(index) {
   const p = filtered[index]; if (!p) return;
   const v = selectedVariant(p);
   $('viewer-position').textContent = p.task.toUpperCase() + ' / ' + (index + 1) + ' OF ' + number(filtered.length);
-  $('viewer-title').textContent = title(p) + ' · LoRA-' + p.factor;
+  $('viewer-title').textContent = title(p) + ' · LoRA-' + p.factor + ' · ' + viewDescription();
   $('viewer-parameter').textContent = p.parameter;
   $('viewer-image').src = v.url; $('viewer-image').alt = p.parameter + ' ' + viewDescription() + '，' + selectedMode().label;
   $('original').href = v.url; $('download').href = v.url; $('download').download = p.task + '-' + v.file;
-  $('viewer-meta').textContent = modeDescription() + ' ' + scaleText(v) + ' · before: ' + p.statuses.before + ' / after: ' + p.statuses.after;
+  $('viewer-meta').textContent = modeDescription() + ' ' + scaleText(v) + ' · ' + (state.view === 'parameter-difference' ? 'step 1: ' + p.parameter_statuses.step1 + ' / final: ' + p.parameter_statuses.final : 'before: ' + p.statuses.before + ' / after: ' + p.statuses.after);
   $('viewer-statistics').replaceChildren(statisticsPanel(p));
   $('viewer-previous').disabled = index === 0; $('viewer-next').disabled = index >= filtered.length - 1;
   $('zoom').value = '100'; setZoom();
@@ -124,7 +134,7 @@ async function boot() {
     const response = await fetch('/api/catalog'); if (!response.ok) throw new Error('索引请求失败：' + response.status);
     catalog = await response.json();
     catalog.normalizations = catalog.normalizations || [{id:'shared-linear',label:'共用线性色标 · 看量级',description:'前后共用原始梯度线性色标；小梯度可能接近白色。'}];
-    catalog.views = catalog.views || [{id:'comparison', label:'before / after 分开展示'}];
+    catalog.views = catalog.views || [{id:'comparison', label:'before / after 梯度对照'}];
     if (!catalog.views.some((v) => v.id === state.view)) state.view = 'comparison';
     if (!catalog.normalizations.some((m) => m.id === state.norm)) state.norm = catalog.default_normalization || catalog.normalizations[0].id;
     if (state.task !== 'all' && !catalog.tasks.some((t) => t.id === state.task)) state.task = catalog.tasks[0].id;
@@ -133,6 +143,7 @@ async function boot() {
     if (!['all','A','B'].includes(state.factor)) state.factor = 'all';
     $('task-count').textContent = catalog.tasks.length; $('plot-count').textContent = number(catalog.plot_count); $('matrix-count').textContent = number(catalog.matrix_count); $('layer-count').textContent = catalog.layers.length;
     $('experiment').textContent = catalog.experiment; $('run').textContent = catalog.run; $('root').textContent = catalog.root;
+    $('parameter-root').textContent = catalog.parameter_root || '未接入：该实验仅提供梯度对照';
     addOptions($('layer'), catalog.layers, (v) => 'Layer ' + String(v).padStart(2, '0'));
     addOptions($('module'), catalog.modules, (v) => v);
     ['normalization','viewer-normalization'].forEach((id) => { addOptions($(id), catalog.normalizations.map((m) => m.id), (v) => catalog.normalizations.find((m) => m.id === v).label); $(id).addEventListener('change', () => setNormalization($(id).value)); });

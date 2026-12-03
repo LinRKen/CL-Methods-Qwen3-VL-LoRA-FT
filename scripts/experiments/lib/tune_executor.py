@@ -533,14 +533,21 @@ def _register_outputs(job_dir, job, config, inputs, identities, deepspeed_sha256
         environment["CUDA_VISIBLE_DEVICES"] = ""
         environment["PYTHONPATH"] = str(Path(config["experiment"]["repo_root"]) / "qwen-vl-finetune")
         subprocess.run([config["tune"]["run"]["python"], "-c",
-                        "from qwenvl.train.gradient_record import validate_record; import sys; validate_record(sys.argv[1])",
-                        str(path)], env=environment, check=True, timeout=300)
+                        "from qwenvl.train.gradient_record import validate_record; import sys; validate_record(sys.argv[1], sys.argv[2])",
+                        str(path), str(output / "adapter")], env=environment, check=True, timeout=300)
         record = read_json(path / "manifest.json")
         if (record["world_size"] != world_size or record["final_global_step"] != summary["global_step"]
                 or record["configuration"]["training"]["run_name"] != arguments_run_name(job)
                 or record["configuration"]["annotation_sha256"] != sha256_file(
                     inputs["annotation-{}-train".format(job["task"])]["path"])):
             raise ValueError("Gradient record describes a different training job")
+        if params.get("lora_parameter_record", False):
+            snapshots = record.get("parameter_snapshots", {})
+            if (summary.get("lora_parameter_record") is not True
+                    or snapshots.get("status") != "complete"
+                    or snapshots.get("stages", {}).get("step1", {}).get("global_step") != 1
+                    or snapshots.get("final_global_step") != summary["global_step"]):
+                raise ValueError("LoRA parameter snapshots do not describe this completed tune")
         manifests.append(("gradient-record", make_manifest("gradient_record", path, producer=producer,
                                                            metadata=metadata)))
     for role, manifest in manifests:
