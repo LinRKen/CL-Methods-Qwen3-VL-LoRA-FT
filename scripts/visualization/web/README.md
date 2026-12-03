@@ -102,3 +102,13 @@ before/after statistics. Each parameter/task keeps its own color range.
 Image and download links follow both selections. Images use public, max-age=86400
 for the public site; catalog remains application/json with no-cache, suitable for
 Cloudflare edge Brotli. Raw tensors, datasets and unlisted files are not served.
+
+## Frontend updates and browser/CDN caches
+
+HTML uses same-origin app.js and style.css URLs with automatic SHA-256 query
+versions. A script or stylesheet update changes its URL, so a browser or CDN
+retaining the previous /app.js cannot mix that script with a newer page. The
+server snapshots the matching HTML/JS/CSS bundle at startup and sends no-store
+for these three resources. Restart the gallery after changing frontend files;
+the fixed IPv4 address/port and Cloudflare route stay the same. Catalog JSON
+remains no-cache and public image caching is unchanged.

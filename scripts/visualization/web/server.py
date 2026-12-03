@@ -2,6 +2,7 @@
 """Read-only gallery for manifest-backed LoRA gradient heatmaps (stdlib only)."""
 import argparse
 import datetime
+import hashlib
 import json
 import mimetypes
 import re
@@ -25,6 +26,26 @@ NORMALIZATIONS = [
 ]
 STATIC_ROOT = Path(__file__).resolve().parent
 STATIC_FILES = {'/': 'index.html', '/index.html': 'index.html', '/style.css': 'style.css', '/app.js': 'app.js'}
+
+
+def load_static_assets(root):
+    # Freeze one matching HTML/JS/CSS bundle for this server process. Content hashes
+    # change the URLs when assets change, including behind a CDN caching /app.js.
+    assets = {}
+    html = (root / 'index.html').read_text(encoding='utf-8')
+    for route, name in STATIC_FILES.items():
+        if name == 'index.html':
+            continue
+        body = (root / name).read_bytes()
+        content_type = mimetypes.guess_type(name)[0] or 'application/octet-stream'
+        if content_type.startswith('text/') or content_type == 'application/javascript':
+            content_type += '; charset=utf-8'
+        assets[route] = (body, content_type)
+        version = hashlib.sha256(body).hexdigest()
+        html = html.replace('"' + route + '"', '"' + route + '?v=' + version + '"')
+    page = (html.encode('utf-8'), 'text/html; charset=utf-8')
+    assets['/'] = assets['/index.html'] = page
+    return assets
 
 
 def load_catalog(root, difference_root=None, *, view="comparison"):
@@ -149,6 +170,7 @@ class GalleryServer(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, address, catalog, images, manifests):
+        self.static_assets = load_static_assets(STATIC_ROOT)
         self.catalog = catalog
         self.catalog_bytes = json.dumps(catalog, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode('utf-8')
         self.images = images
@@ -157,7 +179,7 @@ class GalleryServer(ThreadingHTTPServer):
 
 
 class GalleryHandler(BaseHTTPRequestHandler):
-    server_version = 'LoRAGallery/1.2'
+    server_version = 'LoRAGallery/1.3'
 
     def do_GET(self):
         self.dispatch(False)
@@ -175,8 +197,8 @@ class GalleryHandler(BaseHTTPRequestHandler):
         self.send_header('Content-Security-Policy', "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
         self.end_headers()
 
-    def data(self, body, content_type, head, status=200):
-        self.send_headers(len(body), content_type, status=status)
+    def data(self, body, content_type, head, status=200, cache="no-cache"):
+        self.send_headers(len(body), content_type, cache=cache, status=status)
         if not head:
             self.wfile.write(body)
 
@@ -205,8 +227,9 @@ class GalleryHandler(BaseHTTPRequestHandler):
                 task = route[len('/api/manifests/'):]
                 if task in self.server.manifests:
                     return self.file(self.server.manifests[task], head)
-            if route in STATIC_FILES:
-                return self.file(STATIC_ROOT / STATIC_FILES[route], head)
+            if route in self.server.static_assets:
+                body, content_type = self.server.static_assets[route]
+                return self.data(body, content_type, head, cache="no-store")
             if route in self.server.images:
                 return self.file(self.server.images[route], head, image=True)
             return self.data(b'{"error":"not found"}', 'application/json; charset=utf-8', head, status=404)
