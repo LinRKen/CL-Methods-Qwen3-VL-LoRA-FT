@@ -138,7 +138,9 @@ class ParameterDifferenceTests(unittest.TestCase):
                 {"final": {name: {"tensor_key": key}}},
                 {"final": snapshot / "adapter_model.safetensors"})
         _validate_saved_adapter_matches(data, adapter)
-        save_file({key: values[key] + 1}, str(adapter / "adapter_model.safetensors"))
+        save_file({key: values[key].to(torch.bfloat16)}, str(adapter / "adapter_model.safetensors"))
+        _validate_saved_adapter_matches(data, adapter)
+        save_file({key: values[key].to(torch.bfloat16) + 1}, str(adapter / "adapter_model.safetensors"))
         with self.assertRaisesRegex(ValueError, "Saved adapter differs"):
             _validate_saved_adapter_matches(data, adapter)
         save_file(values, str(adapter / "adapter_model.safetensors"))
