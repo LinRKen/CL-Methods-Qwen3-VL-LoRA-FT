@@ -14,6 +14,7 @@ def main():
     parser.add_argument('--output', required=True)
     parser.add_argument('--expected-tasks', type=int)
     parser.add_argument('--expected-plots', type=int)
+    parser.add_argument('--expect-difference', action='store_true')
     args = parser.parse_args()
     root = args.url.rstrip('/')
     output = Path(args.output)
@@ -30,7 +31,7 @@ def main():
         assert len(catalog['tasks']) == args.expected_tasks
     if args.expected_plots is not None:
         assert catalog['plot_count'] == args.expected_plots
-    assert catalog['image_count'] == catalog['plot_count'] * 3
+    assert catalog['image_count'] == catalog['plot_count'] * (6 if args.expect_difference else 3)
     checks.append('catalog health and three complete modes')
     for plot in catalog['plots']:
         assert len(plot['variants']) == 3
@@ -39,7 +40,8 @@ def main():
     checks.append('all catalog parameters expose raw statistics and three variants')
     for task in catalog['tasks']:
         plot = next(p for p in catalog['plots'] if p['task'] == task['id'])
-        for mode, variant in plot['variants'].items():
+        groups = [plot['variants']] + ([plot['differences']] if args.expect_difference else [])
+        for mode, variant in [(mode, variant) for group in groups for mode, variant in group.items()]:
             data = get(variant['url'])
             assert data.startswith(b'\x89PNG\r\n\x1a\n')
             assert hashlib.sha256(data).hexdigest() == variant['sha256']
@@ -61,7 +63,7 @@ def main():
         page.locator('.card').first.wait_for()
         assert page.locator('#normalization').input_value() == 'shared-symlog'
         assert 'shared-symlog' in page.locator('.card img').first.get_attribute('src')
-        page.wait_for_function("document.querySelector('.card img').complete && document.querySelector('.card img').naturalWidth > 0")
+        page.wait_for_function("() => document.querySelector('.card img').complete && document.querySelector('.card img').naturalWidth > 0")
         raw = page.locator('.card .raw-statistics').first.inner_text()
         assert 'RMS' in raw and 'P99' in raw
         page.screenshot(path=str(output/'desktop.png'),full_page=False)
@@ -74,8 +76,42 @@ def main():
             if mode == 'independent-linear':
                 assert '不能比较绝对梯度' in page.locator('#mode-description').inner_text()
         checks.append('three gallery modes preserve raw statistics and update URL/image')
+        if args.expect_difference:
+            controls = page.locator('.normalization-controls')
+            a = page.locator('#normalization').bounding_box()
+            b = page.locator('#view').bounding_box()
+            assert abs(a['y'] - b['y']) < 3, (a, b)
+            for content in ('difference','comparison'):
+                page.select_option('#view', content)
+                for mode in ('independent-linear','shared-linear','shared-symlog'):
+                    page.select_option('#normalization', mode)
+                    assert page.locator('#view').input_value() == content
+                    assert page.locator('#viewer-view').input_value() == content
+                    image = page.locator('.card img').first
+                    assert ('/difference/' in image.get_attribute('src')) == (content == 'difference')
+                    assert mode in image.get_attribute('src')
+                    page.wait_for_function("() => document.querySelector('.card img').complete && document.querySelector('.card img').naturalWidth > 0")
+                    text = page.locator('.card .raw-statistics').first.inner_text()
+                    assert ('after − before' in text) == (content == 'difference')
+                    assert 'view=' + content in page.url and 'norm=' + mode in page.url
+                    if content == 'difference':
+                        assert 'after − before' in page.locator('#mode-description').inner_text()
+            page.select_option('#view','difference')
+            page.select_option('#normalization','independent-linear')
+            page.reload(wait_until='networkidle')
+            assert page.locator('#view').input_value() == 'difference'
+            assert page.locator('#normalization').input_value() == 'independent-linear'
+            page.screenshot(path=str(output/'difference-desktop.png'))
+            checks.append('six combinations, side-by-side controls, correct descriptions and URL persistence')
         page.locator('.image-button').first.click()
         assert page.locator('#viewer').evaluate('(e) => e.open')
+        if args.expect_difference:
+            page.select_option('#viewer-view','comparison')
+            assert page.locator('#view').input_value() == 'comparison'
+            assert '/difference/' not in page.locator('#viewer-image').get_attribute('src')
+            page.select_option('#viewer-view','difference')
+            assert page.locator('#view').input_value() == 'difference'
+            assert '/difference/' in page.locator('#viewer-image').get_attribute('src')
         page.select_option('#viewer-normalization', 'independent-linear')
         assert page.locator('#normalization').input_value() == 'independent-linear'
         assert 'independent-linear' in page.locator('#viewer-image').get_attribute('src')
@@ -121,13 +157,15 @@ def main():
         mobile = browser.new_page(viewport={'width':390,'height':844},is_mobile=True,device_scale_factor=1)
         mobile.on('pageerror', lambda error: errors.append(str(error)))
         mobile.goto(root,wait_until='networkidle')
-        mobile.wait_for_function("document.querySelector('.card img').complete && document.querySelector('.card img').naturalWidth > 0")
+        mobile.wait_for_function("() => document.querySelector('.card img').complete && document.querySelector('.card img').naturalWidth > 0")
         assert mobile.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
+        if args.expect_difference:
+            mobile.select_option('#view','difference')
         mobile.select_option('#normalization','independent-linear')
         assert mobile.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
         mobile.select_option('#normalization','shared-symlog')
         mobile.locator('.card img').evaluate_all('(images) => images.forEach(img => img.loading = "eager")')
-        mobile.wait_for_function("Array.from(document.querySelectorAll('.card img')).every(img => img.complete && img.naturalWidth > 0)")
+        mobile.wait_for_function("() => Array.from(document.querySelectorAll('.card img')).every(img => img.complete && img.naturalWidth > 0)")
         mobile.locator('.card img').evaluate_all('(images) => Promise.all(images.map(img => img.decode()))')
         for card in mobile.locator('.card').all():
             card.scroll_into_view_if_needed()
@@ -136,6 +174,11 @@ def main():
         mobile.evaluate('() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
         mobile.screenshot(path=str(output/'mobile.png'),full_page=True)
         checks.append('mobile mode switch without document horizontal overflow')
+        if args.expect_difference:
+            page.goto(root+'?view=unknown&norm=unknown',wait_until='networkidle')
+            assert page.locator('#view').input_value() == 'comparison'
+            assert page.locator('#normalization').input_value() == 'shared-symlog'
+            checks.append('invalid URL choices recover to comparison and default color mode')
         assert not errors, errors
         checks.append('no browser JavaScript or console errors')
         browser.close()

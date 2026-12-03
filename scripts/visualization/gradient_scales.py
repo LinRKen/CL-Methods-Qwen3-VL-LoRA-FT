@@ -61,3 +61,18 @@ def display_mapping(arrays, mode, linthresh_ratio=1e-4):
     else:
         norm = Normalize(vmin=-limit, vmax=limit)
     return displayed, norm, metadata
+
+
+def gradient_difference(before, after):
+    """Subtract raw gradients before any display scaling; missing is not zero."""
+    for value in (before, after):
+        if value is not None and (value.ndim != 2 or not np.isfinite(value).all()):
+            raise ValueError("Expected finite gradient matrices")
+    if before is None or after is None:
+        return None
+    if before.shape != after.shape:
+        raise ValueError("Gradient shapes must match for after - before")
+    difference = np.subtract(after, before)
+    if not np.isfinite(difference).all():
+        raise ValueError("Non-finite gradient difference")
+    return difference
