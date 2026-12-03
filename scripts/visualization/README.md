@@ -103,6 +103,25 @@ CUDA_VISIBLE_DEVICES='' /home/linruikang/data/envs/Qwen3VL-LoRA-FT/bin/python \
 ~~~
 
 可选 --output-root、--render-id、--name-contains、--dpi、--format=png/pdf/svg。
-每个 A/B 单独生成 before/after 并排图，共用对称零中心色标；不同参数可用不同范围。
-全零矩阵使用占位范围 [-1,1] 并注明实际 max_abs=0；missing 明确显示为缺失。
-图片显示分辨率不改变原始矩阵完整性。已有 render ID 拒绝覆盖，换 ID 即可重绘。
+每个 A/B 生成 before/after 并排图，可用 --all-normalizations 一次生成三种显示模式，
+或 --normalization 指定一个或多个模式；不指定时保留旧版 shared-linear 行为：
+
+| 模式 | 用法与含义 |
+| --- | --- |
+| shared-symlog | 前后共用对称对数色标，保留正负号与零点，增强小梯度细节；色条仍为原始梯度单位 |
+| independent-linear | 每张矩阵分别除以自身 max(abs(g))，映射到 [-1,1]；仅比较结构，不用颜色深浅比较绝对大小 |
+| shared-linear | 前后共用原始梯度的对称线性色标，便于观察绝对量级差异 |
+
+对称对数底数为 10，零附近使用线性映射。线性阈值为该参数前后共同最大绝对值乘以
+--symlog-linthresh-ratio，默认 1e-4；全零对使用有限占位范围。刻度只显示零点与线性
+阈值外的对数刻度，避免零点附近标签重叠。不同参数、任务不保证共用范围。
+
+manifest 记录各模式文件、SHA-256、色标范围、阈值、独立归一化除数，以及每阶段的
+原始 min/max、max_abs、mean、RMS、P50/P99 绝对值和零元素数。每张导出图注明原始
+max_abs/RMS。统计均基于变换前的完整梯度；绘图不写回 safetensors，不裁去离群值。
+missing 明确显示为缺失，全零矩阵保持为零。已有 render ID 拒绝覆盖，换 ID 即可重绘。
+图片显示分辨率不改变原始矩阵完整性。
+
+## 浏览器查看已有 heatmap
+
+只读网站入口与 SSH 端口转发方法见 [web/README.md](web/README.md)。支持按 task、层、模块、A/B 筛选、搜索、分页、大图缩放及当前模式原图下载。多模式图片中默认显示 shared-symlog，可在列表和大图中切换并保存到 URL，旁边展示原始统计；旧版单线性色标 manifest 仍可浏览。网站只读取已有图片和 manifest，不触发训练或重新绘图。

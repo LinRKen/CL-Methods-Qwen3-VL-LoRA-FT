@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LoRA 梯度对照 · Qwen3-VL</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand"><span class="brand-mark">∇</span><div>Gradient Atlas<small>QWEN3-VL · LORA</small></div></div>
+      <p class="section-label">实验任务</p>
+      <nav id="tasks" aria-label="选择实验任务"></nav>
+      <div class="sidebar-note"><strong>如何阅读</strong><p>每张图对应一个 LoRA 参数，左侧为 before，右侧为 after。</p><div class="legend-bar"></div><div class="legend-labels"><span>负梯度</span><span>0</span><span>正梯度</span></div><p>可切换对称对数、独立归一化或线性色标。比较绝对大小时，请查看原始 RMS 和 max |g|。</p></div>
+      <div class="sidebar-bottom">完整梯度矩阵已保留<br>色标变换仅用于绘图</div>
+    </aside>
+    <main>
+      <header class="page-header"><div><div class="eyebrow">VISUAL EXPLORATION / 01</div><h1>LoRA 梯度对照</h1><p>同一 effective batch，观察训练前后的 A / B 梯度变化。</p></div><span class="status-badge"><i></i>记录与绘图已完成</span></header>
+      <section class="metrics" aria-label="实验概览"><div><span>独立任务</span><strong id="task-count">—</strong></div><div><span>前后对照图</span><strong id="plot-count">—</strong></div><div><span>完整梯度矩阵</span><strong id="matrix-count">—</strong></div><div><span>可浏览层数</span><strong id="layer-count">—</strong></div></section>
+      <section class="browser-panel" aria-label="梯度图片浏览器">
+        <div class="section-heading"><div><div class="eyebrow">PARAMETER GALLERY</div><h2 id="task-title">加载中</h2></div><a id="manifest-link" href="/api/catalog" target="_blank" rel="noopener">参数索引 ↗</a></div>
+        <form id="filters" class="filters">
+          <label>层<select id="layer"><option value="all">全部层</option></select></label>
+          <label>模块<select id="module"><option value="all">全部模块</option></select></label>
+          <label>LoRA 矩阵<select id="factor"><option value="all">A + B</option><option value="A">仅 A</option><option value="B">仅 B</option></select></label>
+          <label class="search-field">搜索参数<input id="search" type="search" autocomplete="off" placeholder="例如 layers.12 或 q_proj"></label>
+          <button id="reset" class="button secondary" type="button">重置筛选</button>
+        </form>
+        <div class="normalization-controls"><label>显示模式<select id="normalization" aria-describedby="mode-description"></select></label><p id="mode-description" role="status" aria-live="polite"></p></div>
+        <div class="results-toolbar"><p id="result-count" role="status" aria-live="polite">正在读取图片索引…</p><div class="display-controls"><label class="compact-label">每页<select id="page-size"><option>6</option><option>12</option><option>24</option></select></label><div class="segmented" aria-label="布局"><button id="wide-layout" type="button" aria-pressed="true">大图</button><button id="grid-layout" type="button" aria-pressed="false">双列</button></div></div></div>
+        <div id="error" class="error" role="alert" hidden></div>
+        <div id="cards" class="cards"></div>
+        <div id="empty" class="empty" hidden><span>∅</span><h3>没有符合条件的参数</h3><p>试试其他层、模块或搜索词。</p><button id="empty-reset" type="button" class="button">清除筛选</button></div>
+        <div class="pagination"><button id="previous" class="button secondary" type="button">← 上一页</button><span id="page-label"></span><button id="next" class="button secondary" type="button">下一页 →</button></div>
+      </section>
+      <footer><details><summary>实验与图片位置</summary><dl><dt>Experiment</dt><dd id="experiment"></dd><dt>Tune run</dt><dd id="run"></dd><dt>图片目录（955）</dt><dd id="root"></dd></dl></details><p id="scale-note"></p></footer>
+    </main>
+  </div>
+  <dialog id="viewer" aria-labelledby="viewer-title"><div class="viewer-head"><div><span class="eyebrow" id="viewer-position"></span><h2 id="viewer-title"></h2></div><button id="close-viewer" type="button" class="button secondary">关闭 <kbd>Esc</kbd></button></div><p id="viewer-parameter" class="parameter-name"></p><div class="viewer-tools"><div><button id="viewer-previous" type="button" class="button secondary">← 上一张</button><button id="viewer-next" type="button" class="button secondary">下一张 →</button></div><label>显示模式 <select id="viewer-normalization"></select></label><label>缩放 <input id="zoom" type="range" min="50" max="250" step="25" value="100"><span id="zoom-value">100%</span></label><a id="original" target="_blank" rel="noopener">打开原图 ↗</a><a id="download" download>下载 PNG ↓</a></div><p id="viewer-meta" class="viewer-meta"></p><div id="viewer-statistics"></div><div class="viewer-image-wrap"><img id="viewer-image" alt=""></div></dialog>
+</body>
+</html>
