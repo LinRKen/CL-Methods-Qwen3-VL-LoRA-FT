@@ -71,7 +71,8 @@ TUNE_FIELDS = {
     "lora_alpha": "positive_int", "lora_dropout": "dropout", "min_pixels": "positive_int",
     "max_pixels": "positive_int", "video_min_frames": "positive_int", "video_max_frames": "positive_int",
     "video_min_pixels": "positive_int", "video_max_pixels": "positive_int", "video_fps": "positive",
-    "base_interval": "positive_int", "eval_strategy": ("no",), "save_strategy": ("epoch", "steps"),
+    "base_interval": "positive_int", "eval_strategy": ("no",), "save_strategy": ("no", "epoch", "steps"),
+    "save_only_model": "bool",
     "save_steps": "positive_int", "save_total_limit": "positive_int",
     "report_to": ("wandb", "none"), "deepspeed": "text",
     "lora_random_ab": "bool", "lora_init_seed": "nonnegative_int",
@@ -202,7 +203,7 @@ def validate_config(value, partial=False):
         for name, fields in (("params", PARAM_FIELDS[stage]), ("run", RUN_FIELDS[stage])):
             if name in section:
                 _check_mapping(section[name], fields, stage + "." + name, partial,
-                               optional=VIZ_OPTIONAL_FIELDS if stage == "tune" and name == "params" else ())
+                               optional=(*VIZ_OPTIONAL_FIELDS, "save_only_model") if stage == "tune" and name == "params" else ())
         if "jobs" in section:
             if not isinstance(section["jobs"], dict):
                 _fail(stage + ".jobs", "expected a mapping keyed by low-level job ID")
@@ -249,6 +250,8 @@ def validate_config(value, partial=False):
     tune = value["tune"]["params"]
     if tune["bf16"] and tune["fp16"]:
         _fail("tune.params", "bf16 and fp16 cannot both be true")
+    if tune["save_strategy"] == "no" and not tune.get("save_only_model", True):
+        _fail("tune.params.save_only_model", "final-adapter saving requires true")
     if not tune["lora_enable"] or tune["tune_mm_vision"]:
         _fail("tune.params", "this pipeline requires LoRA with a frozen vision encoder")
     if tune["data_flatten"] and tune["data_packing"]:

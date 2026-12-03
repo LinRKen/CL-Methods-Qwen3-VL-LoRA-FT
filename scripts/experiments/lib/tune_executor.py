@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import struct
 import subprocess
 import time
 import uuid
@@ -26,6 +27,17 @@ GRADIENT_ROOT = "/home/linruikang/data/results/CL-Methods/Qwen3-VL/LoRA-FT/visua
 def gradient_record_path(job, config):
     root = Path(config["tune"]["params"].get("gradient_record_root", GRADIENT_ROOT))
     return root.joinpath(*(job[key] for key in ("experiment_id", "run_id", "job_id")))
+
+
+FINAL_ADAPTER_ONLY = "final_adapter_only"
+
+
+def _require_compact_params(params):
+    # Old epoch/steps snapshots remain readable for infer, audit and reuse.
+    # Executing them unchanged would recreate the unwanted recovery files.
+    if params["save_strategy"] != "no" or not params.get("save_only_model", True):
+        raise ValueError("New LoRA training requires save_strategy=no and save_only_model=true; "
+                         "legacy frozen saving settings are read-only, prepare a new experiment")
 
 
 @contextmanager
@@ -315,6 +327,8 @@ def _inputs(job, snapshot, supplied, resume_training_state, experiment_dir, worl
     resume = job["resume_training_state"] if resume_training_state is None else resume_training_state
     if type(resume) is not bool or (checkpoints and not resume) or (resume and not checkpoints):
         raise ValueError("Full restore requires one explicit checkpoint and resume_training_state=true")
+    if resume and params["save_strategy"] == "no":
+        raise ValueError("Compact runs restart the task from its parent adapter/base, not a recovery checkpoint")
     identities = {role: inputs[role]["fingerprint"] for role in expected}
     for manifest in adapters + checkpoints:
         if manifest["producer"] is None:
@@ -401,13 +415,14 @@ def _gpu_identity(config, env, group):
 def build_tune_command(job, config, inputs, output, world_size, *, master_port=None):
     """Build argv only; no shell, automatic checkpoint search or YAML reloading."""
     run, params = config["tune"]["run"], config["tune"]["params"]
+    _require_compact_params(params)
     train_root = Path(config["experiment"]["repo_root"]) / "qwen-vl-finetune"
     command = [run["python"], "-m", "torch.distributed.run", "--nnodes=1",
                "--nproc_per_node={}".format(world_size), "--max_restarts=0",
                "--master_addr=" + run["master_addr"],
                "--master_port=" + str(run["master_port"] if master_port is None else master_port),
                str(train_root / "qwenvl" / "train" / "train_qwen.py")]
-    arguments = {**params, "model_name_or_path": inputs["base-model"]["path"],
+    arguments = {**params, "save_only_model": True, "model_name_or_path": inputs["base-model"]["path"],
                  "processor_name_or_path": inputs["processor"]["path"],
                  "annotation_path": inputs["annotation-{}-train".format(job["task"])]["path"],
                  "media_root": config["experiment"]["dataset_root"],
@@ -516,9 +531,15 @@ def _register_outputs(job_dir, job, config, inputs, identities, deepspeed_sha256
     metadata = _output_metadata(job, inputs, identities, deepspeed_sha256, world_size)
     metadata["global_step"] = summary["global_step"]
     _adapter_config(output / "adapter", params, inputs["base-model"]["path"])
-    checkpoints, _ = _checkpoint_manifests(job, config, inputs, metadata, output, world_size)
-    if not any(role == "checkpoint-{}".format(summary["global_step"]) for role, _ in checkpoints):
-        raise ValueError("Final training step has no complete resumable checkpoint")
+    if params["save_strategy"] == "no":
+        _compact_output_layout(output, params, summary)
+        metadata.update(checkpoint_save_policy=FINAL_ADAPTER_ONLY, can_resume_training_state=False)
+        checkpoints = []
+    else:
+        # Compatibility for inspecting legacy outputs; new execution rejects this mode.
+        checkpoints, _ = _checkpoint_manifests(job, config, inputs, metadata, output, world_size)
+        if not any(role == "checkpoint-{}".format(summary["global_step"]) for role, _ in checkpoints):
+            raise ValueError("Final training step has no complete resumable checkpoint")
     manifests = [("adapter", make_manifest("adapter", output / "adapter", producer=producer, metadata=metadata))]
     manifests.extend(checkpoints)
     manifests.append(("training-summary", make_manifest("summary", output / "checkpoints" / "training_result.json",
@@ -559,12 +580,69 @@ def arguments_run_name(job):
     return "/".join(job[key] for key in ("experiment_id", "run_id", "job_id"))
 
 
+def _compact_output_layout(output, params, summary):
+    """Audit small safetensors headers, without torch or reading frozen weights."""
+    if (summary.get("checkpoint_save_policy") != FINAL_ADAPTER_ONLY
+            or summary.get("can_resume_training_state") is not False):
+        raise ValueError("Missing final-adapter-only saving evidence")
+    if {entry.name for entry in (output / "checkpoints").iterdir()} != {"training_result.json"}:
+        raise ValueError("Compact output contains unexpected intermediate/recovery training files")
+    adapter = output / "adapter"
+    weights = adapter / "adapter_model.safetensors"
+    for entry in adapter.rglob("*"):
+        if entry.is_file() and entry.suffix in (".pt", ".pth", ".bin", ".safetensors") and entry != weights:
+            raise ValueError("Unexpected model or training-state payload: " + str(entry))
+    with weights.open("rb") as handle:
+        length_bytes = handle.read(8)
+        if len(length_bytes) != 8:
+            raise ValueError("Incomplete final adapter header")
+        length = struct.unpack("<Q", length_bytes)[0]
+        if length <= 0 or length > 16 * 1024 * 1024:
+            raise ValueError("Invalid final adapter header length")
+        header = json.loads(handle.read(length))
+    tensors = {name: value for name, value in header.items() if name != "__metadata__"}
+    if not tensors:
+        raise ValueError("Empty final adapter")
+    total = 0
+    pairs = {}
+    offsets = []
+    dtype_sizes = {"BF16": 2, "F16": 2, "F32": 4, "F64": 8}
+    for name, value in tensors.items():
+        parts = name.split(".")
+        shape = value.get("shape", [])
+        if (len(parts) < 3 or parts[-2:] not in (["lora_A", "weight"], ["lora_B", "weight"])
+                or "visual" in parts or len(shape) != 2
+                or any(type(size) is not int or size <= 0 for size in shape)
+                or shape[0 if parts[-2] == "lora_A" else 1] != params["lora_r"]
+                or value.get("dtype") not in dtype_sizes):
+            raise ValueError("Invalid/non-LoRA final adapter tensor: " + name)
+        count = shape[0] * shape[1]
+        start, end = value["data_offsets"]
+        if type(start) is not int or type(end) is not int or end - start != count * dtype_sizes[value["dtype"]]:
+            raise ValueError("Invalid final adapter tensor offsets")
+        offsets.append((start, end))
+        pairs.setdefault(".".join(parts[:-2]), set()).add(parts[-2])
+        total += count
+    cursor = 0
+    for start, end in sorted(offsets):
+        if start != cursor:
+            raise ValueError("Final adapter tensor data has a gap or overlap")
+        cursor = end
+    if (any(pair != {"lora_A", "lora_B"} for pair in pairs.values())
+            or weights.stat().st_size != 8 + length + cursor
+            or summary.get("adapter_weights", {}).get("tensor_count") != len(tensors)
+            or summary.get("adapter_weights", {}).get("numel") != total
+            or summary.get("trainable_parameters") != total):
+        raise ValueError("Final adapter payload is incomplete or disagrees with training summary")
+
+
 def execute_tune_job(job_dir, *, gpu_group_index=0, input_manifests=None, resume_training_state=None):
     """Run one job synchronously; parent stage/experiment scheduling is a separate layer."""
     job_dir = Path(job_dir).expanduser().resolve(strict=True)
     with _exclusive(job_dir / ".execution.lock"):
         job, snapshot, experiment_dir, run = _context(job_dir)
         config = snapshot["config"]
+        _require_compact_params(config["tune"]["params"])
         groups = config["tune"]["run"]["gpu_groups"]
         if type(gpu_group_index) is not int or not 0 <= gpu_group_index < len(groups):
             raise ValueError("gpu_group_index must select one frozen tune.run.gpu_groups entry")
@@ -666,7 +744,7 @@ def execute_tune_job(job_dir, *, gpu_group_index=0, input_manifests=None, resume
                 execution.update(status="outputs_registered", finished_at=utc_now(),
                                  elapsed_seconds=time.monotonic() - started)
                 save_execution()
-                update_status(job_dir, "succeeded", "Training finished and adapter/checkpoint manifests registered")
+                update_status(job_dir, "succeeded", "Training finished; final adapter and summary registered (no recovery checkpoint)")
                 execution["status"] = "succeeded"
                 save_execution()
                 return execution
@@ -679,7 +757,8 @@ def execute_tune_job(job_dir, *, gpu_group_index=0, input_manifests=None, resume
                 except Exception as cleanup_error:
                     execution["cleanup_error"] = str(cleanup_error)
                 current, _ = load_job(job_dir)
-                if process is not None and current["status"] == "running":
+                if (process is not None and current["status"] == "running"
+                        and config["tune"]["params"]["save_strategy"] != "no"):
                     # Preserve completed checkpoint manifests from a failed/interrupted
                     # attempt so a later planned job can explicitly request full restore.
                     try:
