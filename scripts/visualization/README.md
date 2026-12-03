@@ -124,4 +124,6 @@ missing 明确显示为缺失，全零矩阵保持为零。已有 render ID 拒�
 
 ## 浏览器查看已有 heatmap
 
-只读网站入口与 SSH 端口转发方法见 [web/README.md](web/README.md)。支持按 task、层、模块、A/B 筛选、搜索、分页、大图缩放及当前模式原图下载。多模式图片中默认显示 shared-symlog，可在列表和大图中切换并保存到 URL，旁边展示原始统计；旧版单线性色标 manifest 仍可浏览。网站只读取已有图片和 manifest，不触发训练或重新绘图。
+公网入口 https://vis-lora.linrken.top ，Cloudflare Tunnel 直连 127.0.0.1:18766，运维方法见 [web/README.md](web/README.md)。支持按 task、层、模块、A/B 筛选、搜索、分页、大图缩放及当前模式原图下载。多模式图片中默认显示 shared-symlog，可在列表和大图中切换并保存到 URL，旁边展示原始统计；旧版单线性色标 manifest 仍可浏览。网站只读取已有图片和 manifest，不触发训练或重新绘图。
+
+在显示模式旁可独立选择 before/after 分开展示或 after − before 梯度差值，两种内容都支持三种色标，并在列表、大图及 URL 中同步。差值先基于原始梯度逐元素相减，再进行显示变换；可用 --view difference 在独立输出根目录补绘，通过服务的 --difference-run-dir 接入，现有对照图继续复用。

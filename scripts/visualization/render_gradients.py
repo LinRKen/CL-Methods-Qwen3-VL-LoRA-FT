@@ -15,7 +15,7 @@ import yaml
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from gradient_scales import MODES, TITLES, display_mapping, gradient_statistics
+from gradient_scales import MODES, TITLES, display_mapping, gradient_statistics, gradient_difference
 sys.path.insert(0, str(REPO / "qwen-vl-finetune"))
 from qwenvl.train.gradient_io import HEATMAP_ROOT, sha256, write_json
 from qwenvl.train.gradient_record import validate_record
@@ -23,7 +23,9 @@ from qwenvl.train.gradient_record import validate_record
 
 def render_record(directory, *, output_root=None, render_id=None, dpi=160,
                   name_contains=None, image_format="png", normalizations=None,
-                  symlog_linthresh_ratio=1e-4):
+                  symlog_linthresh_ratio=1e-4, view="comparison"):
+    if view not in ("comparison", "difference"):
+        raise ValueError("Unsupported gradient view")
     if type(dpi) is not int or dpi < 50 or dpi > 1200:
         raise ValueError("dpi must be an integer in [50, 1200]")
     if image_format not in ("png", "pdf", "svg"):
@@ -55,7 +57,7 @@ def render_record(directory, *, output_root=None, render_id=None, dpi=160,
         raise ValueError("No parameters match the selection")
     output.mkdir(parents=True, exist_ok=False)
     config = {"source": str(root), "source_manifest_sha256": source_sha,
-              "render_id": render_id, "dpi": dpi, "format": image_format,
+              "render_id": render_id, "dpi": dpi, "format": image_format, "view": view,
               "name_contains": name_contains, "colormap": "RdBu_r",
               "normalizations": modes, "symlog_linthresh_ratio": symlog_linthresh_ratio,
               "normalization": TITLES[modes[0]],
@@ -72,22 +74,32 @@ def render_record(directory, *, output_root=None, render_id=None, dpi=160,
                 arrays = {stage: handles[stage].get_tensor(name) if stages[stage][name]["status"] != "missing"
                           else None for stage in ("before", "after")}
                 statistics = {stage: gradient_statistics(value) for stage, value in arrays.items()}
+                if view == "difference":
+                    arrays = {"difference": gradient_difference(arrays["before"], arrays["after"])}
+                    statistics["difference"] = gradient_statistics(arrays["difference"])
                 variants = {}
                 matrix = "A" if ".lora_A." in name else "B"
                 stem = "%04d-lora_%s-%s" % (index, matrix, hashlib.sha256(name.encode()).hexdigest()[:12])
+                if view == "difference":
+                    stem += "--difference"
                 for mode in modes:
                     displayed, norm, mapping = display_mapping(arrays, mode, symlog_linthresh_ratio)
                     filename = stem + ("" if modes == ["shared-linear"] else "--" + mode) + "." + image_format
-                    fig, axes = plt.subplots(1, 2, figsize=(12, 4.8), layout="constrained")
+                    fig, axes = plt.subplots(1, len(arrays), figsize=(12, 4.8), layout="constrained")
+                    axes = list(axes) if view == "comparison" else [axes]
                     try:
-                        for axis, stage in zip(axes, ("before", "after")):
-                            value, entry, stats = displayed[stage], stages[stage][name], statistics[stage]
-                            title = "%s | step %s | %s" % (stage, record["stages"][stage]["global_step"], entry["status"])
+                        for axis, stage in zip(axes, arrays):
+                            value, stats = displayed[stage], statistics[stage]
+                            if view == "difference":
+                                title = "after - before | steps %s - %s" % (
+                                    record["stages"]["after"]["global_step"], record["stages"]["before"]["global_step"])
+                            else:
+                                title = "%s | step %s | %s" % (stage, record["stages"][stage]["global_step"], stages[stage][name]["status"])
                             if stats is not None:
                                 title += "\nraw max|g|=%.3e; RMS=%.3e" % (stats["max_abs"], stats["rms"])
                             axis.set_title(title, fontsize=10)
                             if value is None:
-                                axis.text(.5, .5, "No gradient observed\n(not a zero matrix)", ha="center", va="center", transform=axis.transAxes)
+                                axis.text(.5, .5, ("Difference unavailable\n(before or after gradient missing)" if view == "difference" else "No gradient observed\n(not a zero matrix)"), ha="center", va="center", transform=axis.transAxes)
                             else:
                                 axis.imshow(value, cmap="RdBu_r", norm=norm, aspect="auto", interpolation="nearest")
                             axis.set_xlabel("column index")
@@ -97,7 +109,9 @@ def render_record(directory, *, output_root=None, render_id=None, dpi=160,
                         label = {"shared-linear": "gradient (shared linear)",
                                  "shared-symlog": "gradient (shared symlog; threshold %.2e)" % (mapping["linthresh"] or 0),
                                  "independent-linear": "g / max|g| (each panel scaled separately)"}[mode]
-                        fig.colorbar(scalar, ax=list(axes), label=label, shrink=.82, format="%.2e", ticks=mapping.get("ticks"))
+                        if view == "difference" and mode == "independent-linear":
+                            label = "delta / max|delta| (difference normalized)"
+                        fig.colorbar(scalar, ax=list(axes), label=("after - before: " + label if view == "difference" else label), shrink=.82, format="%.2e", ticks=mapping.get("ticks"))
                         save_options = {"pil_kwargs": {"compress_level": 3}} if image_format == "png" else {}
                         fig.savefig(output / filename, dpi=dpi, **save_options)
                     finally:
@@ -109,7 +123,8 @@ def render_record(directory, *, output_root=None, render_id=None, dpi=160,
                     "vmin": primary["vmin"], "vmax": primary["vmax"],
                     "actual_max_abs": primary["actual_max_abs"], "variants": variants,
                     "statistics": statistics,
-                    "statuses": {stage: stages[stage][name]["status"] for stage in arrays}})
+                    "statuses": {stage: stages[stage][name]["status"] for stage in ("before", "after")},
+                    "view": view})
                 if (index + 1) % 24 == 0 or index + 1 == len(names):
                     write_json(output / "manifest.json", manifest)
                     print("Rendered %s/%s parameters (%s modes)" % (index + 1, len(names), len(modes)), flush=True)
@@ -134,6 +149,7 @@ def main():
     parser.add_argument("--render-id")
     parser.add_argument("--dpi", type=int, default=160)
     parser.add_argument("--name-contains")
+    parser.add_argument("--view", choices=("comparison", "difference"), default="comparison")
     parser.add_argument("--format", choices=("png", "pdf", "svg"), default="png")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--normalization", nargs="+", choices=MODES)
@@ -143,7 +159,7 @@ def main():
     print(render_record(args.record_dir, output_root=args.output_root, render_id=args.render_id,
                         dpi=args.dpi, name_contains=args.name_contains, image_format=args.format,
                         normalizations=MODES if args.all_normalizations else args.normalization,
-                        symlog_linthresh_ratio=args.symlog_linthresh_ratio))
+                        symlog_linthresh_ratio=args.symlog_linthresh_ratio, view=args.view))
 
 
 if __name__ == "__main__":

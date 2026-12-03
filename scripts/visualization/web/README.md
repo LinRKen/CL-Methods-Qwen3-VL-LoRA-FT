@@ -11,14 +11,13 @@ CUDA_VISIBLE_DEVICES='' python3 -B scripts/visualization/web/server.py \
   --port 18766
 ~~~
 
-The server binds only to loopback. From the local machine:
-
-~~~bash
-ssh -N -o ExitOnForwardFailure=yes \
-  -L 127.0.0.1:18765:127.0.0.1:18766 955
-~~~
-
-Open http://localhost:18765 . Keep that tunnel alive while viewing.
+The deployed gallery listens at fixed IPv4 127.0.0.1:18766 and is published
+through Cloudflare Tunnel vis-hub at https://vis-lora.linrken.top (public access).
+Keep this address/port when restarting. Do not change Cloudflare configuration or
+restart cloudflared for gallery updates. All frontend resources use same-origin
+paths. CSP intentionally prevents iframe embedding; use links from navigation pages.
+New sites use vis-<name>.linrken.top and a separate IPv4 loopback port, avoiding
+18766, 18080 and other occupied ports. Report the new port/subdomain for routing.
 
 ## Display modes
 
@@ -66,3 +65,40 @@ manifests are served. Other paths return 404. Restart after changing source mani
 Runtime PID and log files belong in the external visualization/web directory,
 not in the source tree. Stop only the process whose saved PID and command match
 this server and selected experiment. Existing training records are read-only.
+
+## Comparison and gradient difference
+
+The independent "展示内容" selector sits next to "显示模式" and is also available
+in the image viewer. The default remains before/after comparison. Both selectors
+persist in the URL (view=comparison or view=difference, plus norm) and preserve
+filters, page and the other selection.
+
+Render the difference images separately, reusing the existing comparison images:
+
+~~~bash
+CUDA_VISIBLE_DEVICES='' python scripts/visualization/render_gradients.py \
+  --record-dir '/absolute/path/gradient-records/<experiment>/<tune-run>/<job>' \
+  --output-root '/absolute/path/difference-heatmaps' --view difference --all-normalizations
+~~~
+
+Start the gallery with the existing --heatmap-run-dir and the matching
+--difference-run-dir '/absolute/path/difference-heatmaps/<experiment>/<tune-run>'.
+Both roots must have identical tasks, parameter names/shapes/statuses and gradient
+source manifest hashes. Incomplete or mismatched supplements fail before listening.
+Without the optional difference root, older comparison-only galleries still work.
+
+Difference means elementwise raw G_after - G_before, then display mapping:
+
+- shared-symlog: symmetric-log range based on max(abs(delta)); raw difference units.
+- independent-linear: delta / max(abs(delta)) on [-1,1], structure only.
+- shared-linear: symmetric linear range based on max(abs(delta)); raw difference units.
+
+No independently normalized panels are subtracted. Positive/negative colors mean
+an increase/decrease in the signed gradient, not its absolute magnitude. When either
+stage is missing the difference is unavailable, not a zero matrix. All-zero
+differences remain zero. Difference raw max/RMS/P99 are shown alongside the original
+before/after statistics. Each parameter/task keeps its own color range.
+
+Image and download links follow both selections. Images use public, max-age=86400
+for the public site; catalog remains application/json with no-cache, suitable for
+Cloudflare edge Brotli. Raw tensors, datasets and unlisted files are not served.
