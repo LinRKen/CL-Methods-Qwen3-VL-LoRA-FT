@@ -197,6 +197,7 @@ class GradientTests(unittest.TestCase):
         snapshot = load_config(REPO / 'scripts/experiments/configs/gradient_visualization.yaml')
         config = snapshot['config']
         self.assertTrue(config['tune']['params']['gradient_record'])
+        self.assertTrue(config['tune']['params']['lora_parameter_record'])
         self.assertEqual(config['tune']['params']['data_seed'], 42)
         legacy = copy.deepcopy(config)
         for key in VIZ_OPTIONAL_FIELDS: legacy['tune']['params'].pop(key, None)
@@ -204,6 +205,9 @@ class GradientTests(unittest.TestCase):
         for key, value in [('lora_init_seed', -1), ('gradient_record', 'true')]:
             broken = copy.deepcopy(config); broken['tune']['params'][key] = value
             with self.assertRaises(ConfigError): validate_config(broken)
+        invalid_parameter_snapshot = copy.deepcopy(config)
+        invalid_parameter_snapshot['tune']['params']['gradient_record'] = False
+        with self.assertRaises(ConfigError): validate_config(invalid_parameter_snapshot)
         job = {'experiment_id': 'experiment', 'run_id': 'run', 'job_id': 'tune-motion', 'task': 'motion'}
         path = gradient_record_path(job, config)
         self.assertEqual(path.parts[-3:], ('experiment', 'run', 'tune-motion'))
@@ -214,6 +218,7 @@ class GradientTests(unittest.TestCase):
         command = build_tune_command(job, config, inputs, self.root, 2, master_port=29876)
         self.assertEqual(command[command.index('--gradient_record_dir') + 1], str(path))
         self.assertEqual(command[command.index('--lora_init_seed') + 1], '42')
+        self.assertEqual(command[command.index('--lora_parameter_record') + 1], 'true')
 
 
 def nn_model():

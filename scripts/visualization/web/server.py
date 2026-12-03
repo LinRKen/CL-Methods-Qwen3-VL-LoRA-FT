@@ -48,7 +48,10 @@ def load_static_assets(root):
     return assets
 
 
-def load_catalog(root, difference_root=None, *, view="comparison"):
+def load_catalog(root, parameter_root=None, *, view="comparison"):
+    if view not in ("comparison", "parameter-difference"):
+        raise ValueError("Unsupported gallery view: " + str(view))
+    root = Path(root).resolve(strict=True)
     tasks, plots, images, manifests = [], [], {}, {}
     supported = {item['id'] for item in NORMALIZATIONS}
     folders = sorted(root.glob('tune-*'), key=lambda p: (TASK_ORDER.index(p.name[5:]) if p.name[5:] in TASK_ORDER else 99, p.name))
@@ -61,7 +64,7 @@ def load_catalog(root, difference_root=None, *, view="comparison"):
         if manifest.get('status') != 'complete':
             raise ValueError('Render is not complete: {}'.format(path))
         if manifest.get('configuration', {}).get('view', 'comparison') != view:
-            raise ValueError('Unexpected gradient view: ' + str(path))
+            raise ValueError('Unexpected render quantity/view: ' + str(path))
         task = folder.name[5:]
         manifests[task] = path
         count, parameters = 0, set()
@@ -81,25 +84,18 @@ def load_catalog(root, difference_root=None, *, view="comparison"):
                 if Path(filename).name != filename or not filename.endswith('.png'):
                     raise ValueError('Invalid image filename in manifest: {}'.format(filename))
                 image = (path.parent / filename).resolve(strict=True)
-                if path.parent.resolve() not in image.parents:
-                    raise ValueError('Image escapes render directory: ' + filename)
-                if not image.is_file() or image.stat().st_size == 0:
-                    raise ValueError('Missing/empty image: {}'.format(image))
-                prefix = '/images/difference' if view == 'difference' else '/images'
-                key = '{}/{}/{}/{}'.format(prefix, task, mode, filename)
-                if key in images:
-                    raise ValueError('Duplicate image route: ' + key)
-                images[key] = image
-                variants[mode] = dict(variant, url='{}/{}/{}/{}'.format(
-                    prefix, quote(task, safe=''), quote(mode, safe=''), quote(filename, safe='')))
+                if path.parent.resolve() not in image.parents or not image.is_file() or image.stat().st_size == 0:
+                    raise ValueError('Missing, empty or escaping image: {}'.format(image))
+                prefix = '/images/parameters' if view == 'parameter-difference' else '/images'
+                url = '{}/{}/{}/{}'.format(prefix, quote(task, safe=''), quote(mode, safe=''), quote(filename, safe=''))
+                if url in images:
+                    raise ValueError('Duplicate image route: ' + url)
+                images[url] = image
+                variants[mode] = dict(variant, url=url)
             primary_mode = next(item['id'] for item in NORMALIZATIONS if item['id'] in variants)
             primary = variants[primary_mode]
-            # Preserve old links to the top-level image, including legacy manifests.
-            legacy = ('/images/difference' if view == 'difference' else '/images') + '/{}/{}'.format(task, entry['file'])
-            listed_file = next((images[v['url']] for v in variants.values() if v['file'] == entry['file']), None)
-            if listed_file is None:
-                raise ValueError('Primary image is absent from variants')
-            images[legacy] = listed_file
+            legacy_prefix = '/images/parameters' if view == 'parameter-difference' else '/images'
+            images[legacy_prefix + '/{}/{}'.format(task, entry['file'])] = (path.parent / entry['file']).resolve(strict=True)
             layer_match = re.search(r'language_model\.layers\.(\d+)\.', parameter)
             module_match = re.search(r'self_attn\.([^.]+)\.', parameter)
             factor_match = re.search(r'\.lora_([AB])\.', parameter)
@@ -114,53 +110,62 @@ def load_catalog(root, difference_root=None, *, view="comparison"):
                 'filename': primary['file'], 'url': primary['url'], 'variants': variants,
             })
             count += 1
-        tasks.append({'id': task, 'label': task.capitalize(), 'count': count, 'manifest_url': '/api/manifests/' + quote(task, safe='')})
+        task_prefix = '/api/manifests/parameter-difference/' if view == 'parameter-difference' else '/api/manifests/'
+        tasks.append({'id': task, 'label': task.capitalize(), 'count': count,
+                      'manifest_url': task_prefix + quote(task, safe='')})
     if not plots:
         raise ValueError('No plots found in {}'.format(root))
-    views = [{'id': 'comparison', 'label': 'before / after 分开展示'}]
-    if difference_root is not None:
+    views = ([{'id': 'comparison', 'label': 'before / after 梯度对照'}] if view == 'comparison'
+             else [{'id': 'parameter-difference', 'label': 'final − step1 参数差值'}])
+    if parameter_root is not None:
         if view != 'comparison':
-            raise ValueError('Difference supplements require a comparison catalog')
-        other, extra_images, extra_manifests = load_catalog(difference_root, view='difference')
+            raise ValueError('Parameter snapshots supplement a gradient comparison catalog')
+        parameter_root = Path(parameter_root).resolve(strict=True)
+        other, extra_images, extra_manifests = load_catalog(parameter_root, view='parameter-difference')
         if (other['experiment'], other['run']) != (root.parent.name, root.name):
-            raise ValueError('Difference experiment/run does not match comparison')
+            raise ValueError('Parameter-difference experiment/run does not match gradient comparison')
         if set(extra_manifests) != set(manifests):
-            raise ValueError('Difference tasks do not match comparison')
+            raise ValueError('Parameter-difference tasks do not match gradient comparison')
         for task, path in manifests.items():
-            before = json.loads(path.read_text())['configuration'].get('source_manifest_sha256')
-            after = json.loads(extra_manifests[task].read_text())['configuration'].get('source_manifest_sha256')
-            if not before or before != after:
-                raise ValueError('Difference gradient source does not match: ' + task)
+            gradient_source = json.loads(path.read_text(encoding='utf-8'))['configuration'].get('source_manifest_sha256')
+            parameter_source = json.loads(extra_manifests[task].read_text(encoding='utf-8'))['configuration'].get('source_manifest_sha256')
+            if not gradient_source or gradient_source != parameter_source:
+                raise ValueError('Gradient and parameter renders are not from the same tune record: ' + task)
         extra_plots = {plot['id']: plot for plot in other['plots']}
         if set(extra_plots) != {plot['id'] for plot in plots}:
-            raise ValueError('Difference parameters do not match comparison')
+            raise ValueError('Parameter inventories do not match gradient comparison')
         for plot in plots:
-            difference = extra_plots[plot['id']]
-            if difference['shape'] != plot['shape'] or difference['statuses'] != plot['statuses']:
-                raise ValueError('Difference shape/status mismatch: ' + plot['id'])
-            plot['differences'] = difference['variants']
-            plot['statistics']['difference'] = difference['statistics'].get('difference')
+            delta = extra_plots[plot['id']]
+            if delta['shape'] != plot['shape']:
+                raise ValueError('Parameter shape mismatch: ' + plot['id'])
+            plot['parameter_differences'] = delta['variants']
+            plot['parameter_statistics'] = delta['statistics']
+            plot['parameter_statuses'] = delta['statuses']
         images.update(extra_images)
-        manifests.update({'difference/' + task: path for task, path in extra_manifests.items()})
-        views.append({'id': 'difference', 'label': '梯度差值 after − before'})
+        manifests.update({'parameter-difference/' + task: path for task, path in extra_manifests.items()})
+        views.append({'id': 'parameter-difference', 'label': 'final − step1 参数差值'})
     common_modes = set.intersection(*(set(plot['variants']) for plot in plots))
-    if difference_root is not None:
-        common_modes &= set.intersection(*(set(plot['differences']) for plot in plots))
-    available = [item for item in NORMALIZATIONS if item['id'] in common_modes]
+    if parameter_root is not None:
+        common_modes &= set.intersection(*(set(plot['parameter_differences']) for plot in plots))
+    available = [dict(item, parameter_difference_description={
+        'shared-symlog': '对原始 LoRA 参数逐元素计算 ΔW = final − step1，再应用共用对称对数色标；保留符号与零点。',
+        'independent-linear': '先计算 ΔW = final − step1，再除以该矩阵最大绝对值并映射到 [-1, 1]；只比较结构，不比较绝对变化大小。',
+        'shared-linear': '原始 ΔW = final − step1 使用共用对称线性色标；颜色表示权重变化方向与量级。'}[item['id']]) for item in NORMALIZATIONS if item['id'] in common_modes]
     if not available:
         raise ValueError('Plots have no common normalization mode')
     rank = {task['id']: i for i, task in enumerate(tasks)}
-    plots.sort(key=lambda p: (rank[p['task']], p['layer'] if p['layer'] is not None else 999, MODULE_ORDER.get(p['module'], 99), p['factor'], p['filename']))
+    plots.sort(key=lambda p: (rank[p['task']], p['layer'] if p['layer'] is not None else 999,
+                              MODULE_ORDER.get(p['module'], 99), p['factor'], p['filename']))
     catalog = {
-        'title': 'LoRA 梯度对照', 'experiment': root.parent.name, 'run': root.name,
-        'root': str(root), 'loaded_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        'title': 'LoRA 梯度与参数变化', 'experiment': root.parent.name, 'run': root.name,
+        'root': str(root), 'parameter_root': str(parameter_root) if parameter_root else None,
+        'loaded_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
         'tasks': tasks, 'layers': sorted(set(p['layer'] for p in plots if p['layer'] is not None)),
         'modules': sorted(set(p['module'] for p in plots), key=lambda x: (MODULE_ORDER.get(x, 99), x)),
         'plot_count': len(plots),
-        'image_count': sum(len(p['variants']) + len(p.get('differences', {})) for p in plots),
+        'image_count': sum(len(p['variants']) + len(p.get('parameter_differences', {})) for p in plots),
         'matrix_count': sum(sum(s in ('present', 'zero') for s in p['statuses'].values()) for p in plots),
         'views': views, 'default_view': 'comparison',
-        'difference_root': str(difference_root) if difference_root is not None else None,
         'normalizations': available, 'default_normalization': available[0]['id'], 'plots': plots,
     }
     return catalog, images, manifests
@@ -179,7 +184,7 @@ class GalleryServer(ThreadingHTTPServer):
 
 
 class GalleryHandler(BaseHTTPRequestHandler):
-    server_version = 'LoRAGallery/1.3'
+    server_version = 'LoRAGallery/1.4'
 
     def do_GET(self):
         self.dispatch(False)
@@ -240,13 +245,13 @@ class GalleryHandler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--heatmap-run-dir', required=True, type=Path, help='heatmaps/<experiment>/<tune-run>')
-    parser.add_argument('--difference-run-dir', type=Path, help='Optional matching difference renders')
+    parser.add_argument('--parameter-difference-run-dir', type=Path, help='Optional final-minus-step1 LoRA parameter renders from the same tune record')
     parser.add_argument('--host', default='127.0.0.1', choices=['127.0.0.1', 'localhost'])
     parser.add_argument('--port', default=18766, type=int)
     args = parser.parse_args()
     root = args.heatmap_run_dir.resolve(strict=True)
-    difference_root = args.difference_run_dir.resolve(strict=True) if args.difference_run_dir else None
-    catalog, images, manifests = load_catalog(root, difference_root)
+    parameter_root = args.parameter_difference_run_dir.resolve(strict=True) if args.parameter_difference_run_dir else None
+    catalog, images, manifests = load_catalog(root, parameter_root)
     server = GalleryServer((args.host, args.port), catalog, images, manifests)
     print(json.dumps({'status': 'listening', 'host': args.host, 'port': args.port,
                       'tasks': len(catalog['tasks']), 'plots': len(catalog['plots']),

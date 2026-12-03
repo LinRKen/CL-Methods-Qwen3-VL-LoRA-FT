@@ -4,13 +4,15 @@ DeepSpeed/Accelerate call engine.step *inside* accelerator.backward. The initial
 capture therefore wraps engine.step, not Trainer's pre-optimizer callback.
 """
 from contextlib import nullcontext
+import copy
 import importlib.metadata
+import os
 from pathlib import Path
 
 import torch
 import torch.distributed as dist
 from safetensors.torch import save_file
-from transformers import Trainer
+from transformers import Trainer, TrainerCallback
 import yaml
 
 from .gradient_batch import (METADATA, EffectiveBatchCache, IdentityCollator,
@@ -18,6 +20,59 @@ from .gradient_batch import (METADATA, EffectiveBatchCache, IdentityCollator,
 from .gradient_init import lora_parameters
 from .gradient_io import SCHEMA, provenance, record_directory, sha256, write_json
 from .gradient_state import digest_state, ModelReplayState, ZeroReplayState
+
+
+def _snapshot_peft_payload(model, tensors, entries):
+    """Normalize full LoRA tensors and config to the loadable PEFT adapter format."""
+    configurations = getattr(model, "peft_config", None)
+    if configurations is None:
+        for entry in entries:
+            entry["tensor_key"] = entry["name"]
+        return tensors, None
+    if set(configurations) != {"default"}:
+        raise ValueError("Parameter snapshots currently require the default LoRA adapter only")
+    from peft import get_peft_model_state_dict
+    saved = get_peft_model_state_dict(model, state_dict=tensors, adapter_name="default")
+    expected = set()
+    for entry in entries:
+        key = entry["name"].replace(".default.", ".")
+        if key not in saved:
+            raise ValueError("PEFT snapshot key mismatch: " + key)
+        entry["tensor_key"] = key
+        expected.add(key)
+    if set(saved) != expected:
+        raise ValueError("Snapshot must contain only complete LoRA A/B weights")
+    # PeftModel.save_pretrained serializes inference_mode=True. Keep the live
+    # training config untouched while making each snapshot independently loadable.
+    adapter_config = copy.deepcopy(configurations["default"])
+    adapter_config.inference_mode = True
+    return saved, adapter_config
+
+
+class _FirstParameterUpdateCallback(TrainerCallback):
+    """Capture full LoRA A/B matrices after the first completed optimizer update."""
+    def __init__(self, trainer):
+        self.trainer = trainer
+        self.captured = False
+
+    def on_train_begin(self, args, state, control, **kwargs):
+        if state.global_step != 0:
+            raise ValueError("Parameter snapshots require a fresh task, not checkpoint resume")
+        self.captured = False
+        engine = self.trainer._engine()
+        self.skipped_steps = getattr(engine, "skipped_steps", 0)
+        return control
+
+    def on_step_end(self, args, state, control, **kwargs):
+        if not self.captured:
+            engine = self.trainer._engine()
+            if (state.global_step != 1 or not self.trainer.gradient_cache.sealed
+                    or self.trainer.accelerator.optimizer_step_was_skipped
+                    or getattr(engine, "skipped_steps", 0) != self.skipped_steps):
+                raise ValueError("Cannot label a skipped/incomplete optimizer update as step1")
+            self.trainer._capture_parameter_snapshot("step1")
+            self.captured = True
+        return control
 
 
 class GradientRecordingTrainer(Trainer):
@@ -38,9 +93,13 @@ class GradientRecordingTrainer(Trainer):
             dist.broadcast_object_list(exists, src=0)
         if exists[0]:
             raise ValueError("Refusing to overwrite gradient record: " + str(self.gradient_path))
+        parameter_record = bool(getattr(self.args, "lora_parameter_record", False))
         def initialize():
             for name in ("batch", "before", "after"):
                 (self.gradient_path / name).mkdir(parents=True, exist_ok=False)
+            if parameter_record:
+                for name in ("step1", "final"):
+                    (self.gradient_path / "parameters" / name).mkdir(parents=True, exist_ok=False)
             config = {"training": self.args.to_dict(), **self.gradient_context}
             (self.gradient_path / "resolved_config.yaml").write_text(
                 yaml.safe_dump(config, allow_unicode=True, sort_keys=False))
@@ -52,6 +111,11 @@ class GradientRecordingTrainer(Trainer):
                 "initialization": "new A/B Kaiming uniform; inherited adapter unchanged",
                 "gradient_semantics": "native Trainer loss, distributed reduction, unscaled, before clipping",
                 "heatmap_root": self.args.gradient_heatmap_root}
+            if parameter_record:
+                self.gradient_manifest["parameter_snapshots"] = {
+                    "schema": "lora-parameter-snapshots-v1", "status": "recording",
+                    "semantics": "final - parameters after the first optimizer update",
+                    "source_run_name": config["training"].get("run_name"), "stages": {}}
             self._publish()
         self._rank_io(lambda: initialize() if self.is_world_process_zero() else None)
         self.gradient_cache = EffectiveBatchCache()
@@ -69,6 +133,14 @@ class GradientRecordingTrainer(Trainer):
                 self.gradient_seen.add(key)
                 return gradient
             self.gradient_handles.append(parameter.register_hook(mark))
+        if getattr(self.args, "lora_parameter_record", False):
+            self.add_callback(_FirstParameterUpdateCallback(self))
+
+    def train(self, *args, **kwargs):
+        resume = args[0] if args else kwargs.get("resume_from_checkpoint")
+        if getattr(self.args, "lora_parameter_record", False) and resume:
+            raise ValueError("LoRA step1/final snapshots require a new tune; checkpoint resume is not supported")
+        return super().train(*args, **kwargs)
 
     def _publish(self):
         write_json(self.gradient_path / "manifest.json", self.gradient_manifest)
@@ -103,6 +175,65 @@ class GradientRecordingTrainer(Trainer):
                 raise ValueError("Gradient probe currently requires ZeRO stage 3 (or native Trainer)")
             if engine.optimizer.offload_optimizer or engine.optimizer.swap_optimizer:
                 raise ValueError("Gradient replay currently requires non-offloaded ZeRO-3")
+
+    def _capture_parameter_snapshot(self, stage):
+        if stage not in ("step1", "final"):
+            raise ValueError("Unsupported LoRA parameter snapshot stage: " + str(stage))
+        def preflight():
+            if stage in self.gradient_manifest["parameter_snapshots"]["stages"]:
+                raise ValueError("Refusing to overwrite LoRA parameter snapshot: " + stage)
+        self._rank_io(lambda: preflight() if self.is_world_process_zero() else None)
+        tensors, entries, local_error = {}, [], None
+        parameter_pairs = self.gradient_params
+        for start in range(0, len(parameter_pairs), 8):
+            chunk = parameter_pairs[start:start + 8]
+            context = nullcontext()
+            if self._engine() is not None:
+                from deepspeed import zero
+                context = zero.GatheredParameters([parameter for _, parameter in chunk], modifier_rank=0)
+            # Gather in small groups to bound temporary GPU memory; only rank zero retains CPU copies.
+            with context:
+                if self.is_world_process_zero():
+                    for name, parameter in chunk:
+                        try:
+                            shape = list(getattr(parameter, "ds_shape", parameter.shape))
+                            value = parameter.detach()
+                            if value.ndim != 2 or list(value.shape) != shape:
+                                raise ValueError("Incomplete LoRA parameter snapshot: " + name)
+                            value = value.float().cpu().clone().contiguous()
+                            if not torch.isfinite(value).all():
+                                raise ValueError("Nonfinite LoRA parameter snapshot: " + name)
+                            tensors[name] = value
+                            entries.append({"name": name, "shape": shape, "source_dtype": str(parameter.dtype),
+                                            "dtype": "torch.float32",
+                                            "status": "zero" if torch.count_nonzero(value) == 0 else "present"})
+                        except Exception as error:
+                            local_error = "%s: %s" % (type(error).__name__, error)
+        def save():
+            if local_error:
+                raise ValueError(local_error)
+            directory = self.gradient_path / "parameters" / stage
+            saved, snapshot_config = _snapshot_peft_payload(self.model, tensors, entries)
+            adapter_config = None
+            if snapshot_config is not None:
+                snapshot_config.save_pretrained(str(directory))
+                adapter_config = {"file": str((directory / "adapter_config.json").relative_to(self.gradient_path)),
+                                  "sha256": sha256(directory / "adapter_config.json")}
+                path = directory / "adapter_model.safetensors"
+            else:
+                # CPU/toy nn.Modules do not carry PEFT adapter configuration.
+                path = directory / "weights.safetensors"
+            temporary = path.with_name(path.name + ".tmp")
+            save_file(saved, str(temporary), metadata={"format": "pt"})
+            os.replace(temporary, path)
+            metadata = {"capture": "after_first_optimizer_update" if stage == "step1" else "training_end",
+                        "global_step": self.state.global_step,
+                        "file": str(path.relative_to(self.gradient_path)),
+                        "sha256": sha256(path), "parameters": entries, "adapter_config": adapter_config}
+            write_json(directory / "manifest.json", metadata)
+            self.gradient_manifest["parameter_snapshots"]["stages"][stage] = metadata
+            self._publish()
+        self._rank_io(lambda: save() if self.is_world_process_zero() else None)
 
     def _capture(self, stage):
         engine = self._engine()
@@ -205,6 +336,11 @@ class GradientRecordingTrainer(Trainer):
     def finish_gradient_recording(self):
         if not self.gradient_cache.sealed:
             raise ValueError("Training ended before the first complete update")
+        if getattr(self.args, "lora_parameter_record", False):
+            def check_step1():
+                if "step1" not in self.gradient_manifest["parameter_snapshots"]["stages"]:
+                    raise ValueError("Training ended before the first LoRA parameter snapshot")
+            self._rank_io(lambda: check_step1() if self.is_world_process_zero() else None)
         engine = self._engine()
         self._check_engine(engine)
         original_rng = rng_state()
@@ -247,6 +383,8 @@ class GradientRecordingTrainer(Trainer):
             restore_rng(original_rng)
             self.gradient_replaying = False
         after = self._state_signature()
+        if getattr(self.args, "lora_parameter_record", False):
+            self._capture_parameter_snapshot("final")
         report = {"rank": self.args.process_index, "before": before, "after": after,
                   "unchanged": before == after, "rng_restored": digest_state(original_rng) == digest_state(rng_state())}
         def save_report():
@@ -259,6 +397,11 @@ class GradientRecordingTrainer(Trainer):
                 state_reports=[{"file": "after/state-rank-%05d.json" % i,
                                 "sha256": sha256(self.gradient_path / "after" / ("state-rank-%05d.json" % i))}
                                for i in range(self.args.world_size)])
+            if getattr(self.args, "lora_parameter_record", False):
+                snapshots = self.gradient_manifest["parameter_snapshots"]
+                if set(snapshots["stages"]) != {"step1", "final"}:
+                    raise ValueError("Incomplete LoRA parameter snapshots")
+                snapshots.update(status="complete", final_global_step=self.state.global_step)
             self._publish()
         self._rank_io(lambda: complete() if self.is_world_process_zero() else None)
         for handle in self.gradient_handles:

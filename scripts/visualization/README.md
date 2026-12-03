@@ -13,6 +13,7 @@
 | data_seed | 42 | Trainer 数据 sampler 随机种子 |
 | seed | 42 | 训练 RNG、dropout 等 |
 | gradient_record | false | 显式开启记录和结束复测 |
+| lora_parameter_record | false | 同次 tune 保存 step 1 首次成功更新后及训练结束的完整 LoRA A/B 参数；依赖 gradient_record 和 LoRA |
 | gradient_record_root | 下方记录根目录 | batch、梯度与记录 |
 | gradient_heatmap_root | 下方图片根目录 | 独立绘图默认位置 |
 
@@ -38,6 +39,26 @@ loss scale，由 rank 0 写 safetensors。manifest 区分 present、zero 和 mis
 累积状态。逐 rank 核对参数（含冻结参数）、optimizer、scheduler、Trainer/DeepSpeed
 步数及梯度 buffer 的摘要；状态改变即失败。此检查增加一次 effective batch 前后向、
 状态哈希及 CPU 内存开销。
+
+## LoRA 参数快照与差值
+
+lora_parameter_record: true 会在第一次**成功的 optimizer 更新后**保存 step1 A/B，
+并在该 task 训练结束时保存 final A/B。它们都来自同一个全新 tune run；不支持从
+checkpoint 恢复后再补 step1 快照。快照包含完整 FP32 LoRA A/B 权重和可加载的 PEFT
+adapter 配置。正式 final adapter 会逐张量、逐配置核对 final 快照。旧训练没有 step1
+参数快照，不能与新训练的 final 权重混合绘制；需要对目标任务重新 tune 一次。
+
+绘图时先在独立根目录生成参数差值：
+
+~~~bash
+CUDA_VISIBLE_DEVICES='' python scripts/visualization/render_gradients.py --record-dir '/绝对路径/gradient-records/<experiment>/<tune-run>/<job>' --output-root '/绝对路径/visualization/parameter-differences' --view parameter-difference --all-normalizations
+~~~
+
+每个矩阵计算原始 ΔW = final − step1，之后才应用显示模式。参数差值的三种模式与
+梯度对照分别切换：shared-symlog 保留符号和零点并增强小变化，independent-linear
+按单个 ΔW 的最大绝对值归一化到 [-1,1]（仅比较结构），shared-linear 保留原始变化
+量级。参数 manifest 绑定源梯度记录 manifest 的 SHA-256；网页只有在两目录同一
+experiment/run、task、参数形状和源记录指纹都匹配时才启用“参数差值”。
 
 支持 Transformers 4.57.3、Accelerate 1.7.0，原生 Trainer/DDP 或 DeepSpeed
 0.17.1 无 offload ZeRO-3，FP32/BF16。其他版本、FSDP、compile、FP16、ZeRO offload
@@ -80,6 +101,12 @@ gradient-records/<experiment>/<tune-run>/<job>/
   after/gradients.safetensors
   after/manifest.json
   after/state-rank-00000.json
+  parameters/step1/adapter_model.safetensors  # lora_parameter_record 开启时
+  parameters/step1/adapter_config.json
+  parameters/step1/manifest.json
+  parameters/final/adapter_model.safetensors
+  parameters/final/adapter_config.json
+  parameters/final/manifest.json
 heatmaps/<experiment>/<tune-run>/<job>/<render-id>/
   render_config.yaml
   manifest.json
@@ -126,4 +153,4 @@ missing 明确显示为缺失，全零矩阵保持为零。已有 render ID 拒�
 
 公网入口 https://vis-lora.linrken.top ，Cloudflare Tunnel 直连 127.0.0.1:18766，运维方法见 [web/README.md](web/README.md)。支持按 task、层、模块、A/B 筛选、搜索、分页、大图缩放及当前模式原图下载。多模式图片中默认显示 shared-symlog，可在列表和大图中切换并保存到 URL，旁边展示原始统计；旧版单线性色标 manifest 仍可浏览。网站只读取已有图片和 manifest，不触发训练或重新绘图。
 
-在显示模式旁可独立选择 before/after 分开展示或 after − before 梯度差值，两种内容都支持三种色标，并在列表、大图及 URL 中同步。差值先基于原始梯度逐元素相减，再进行显示变换；可用 --view difference 在独立输出根目录补绘，通过服务的 --difference-run-dir 接入，现有对照图继续复用。
+在显示模式旁可独立选择 before/after 梯度对照或 final − step1 LoRA 参数差值，两种内容都支持三种色标，并在列表、大图及 URL 中同步。参数差值先对同一次新 tune 的完整参数矩阵逐元素相减，再进行显示变换；可用 --view parameter-difference 在独立输出根目录绘制，并通过服务的 --parameter-difference-run-dir 接入。旧实验若没有 step1 参数快照，只能继续查看梯度对照。

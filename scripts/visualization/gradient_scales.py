@@ -11,11 +11,11 @@ TITLES = {
 }
 
 
-def gradient_statistics(value):
+def matrix_statistics(value):
     if value is None:
         return None
     if value.ndim != 2 or not np.isfinite(value).all():
-        raise ValueError("Expected a finite gradient matrix")
+        raise ValueError("Expected a finite 2-D matrix")
     absolute = np.abs(value)
     return {
         "count": int(value.size),
@@ -27,6 +27,11 @@ def gradient_statistics(value):
         "abs_p50": float(np.percentile(absolute, 50)),
         "abs_p99": float(np.percentile(absolute, 99)),
     }
+
+
+def gradient_statistics(value):
+    """Backward-compatible name for statistics over any finite matrix."""
+    return matrix_statistics(value)
 
 
 def display_mapping(arrays, mode, linthresh_ratio=1e-4):
@@ -63,16 +68,21 @@ def display_mapping(arrays, mode, linthresh_ratio=1e-4):
     return displayed, norm, metadata
 
 
-def gradient_difference(before, after):
-    """Subtract raw gradients before any display scaling; missing is not zero."""
+def matrix_difference(before, after, *, quantity="matrix"):
+    """Subtract raw matrices before display scaling; missing data is not zero."""
     for value in (before, after):
         if value is not None and (value.ndim != 2 or not np.isfinite(value).all()):
-            raise ValueError("Expected finite gradient matrices")
+            raise ValueError("Expected finite 2-D matrices")
     if before is None or after is None:
         return None
     if before.shape != after.shape:
-        raise ValueError("Gradient shapes must match for after - before")
+        raise ValueError("Matrix shapes must match for after - before")
     difference = np.subtract(after, before)
     if not np.isfinite(difference).all():
-        raise ValueError("Non-finite gradient difference")
+        raise ValueError("Non-finite matrix difference")
     return difference
+
+
+def gradient_difference(before, after):
+    """Backward-compatible raw after-minus-before gradient subtraction."""
+    return matrix_difference(before, after, quantity="gradient")

@@ -75,9 +75,10 @@ TUNE_FIELDS = {
     "save_steps": "positive_int", "save_total_limit": "positive_int",
     "report_to": ("wandb", "none"), "deepspeed": "text",
     "lora_random_ab": "bool", "lora_init_seed": "nonnegative_int",
-    "gradient_record": "bool", "gradient_record_root": "path", "gradient_heatmap_root": "path",
+    "gradient_record": "bool", "lora_parameter_record": "bool",
+    "gradient_record_root": "path", "gradient_heatmap_root": "path",
 }
-VIZ_OPTIONAL_FIELDS = ("lora_random_ab", "lora_init_seed", "gradient_record",
+VIZ_OPTIONAL_FIELDS = ("lora_random_ab", "lora_init_seed", "gradient_record", "lora_parameter_record",
                        "gradient_record_root", "gradient_heatmap_root")
 INFER_FIELDS = {
     "batch_size": "positive_int", "dtype": ("bfloat16", "float16", "float32"),
@@ -254,6 +255,10 @@ def validate_config(value, partial=False):
         _fail("tune.params", "data_flatten and data_packing cannot both be true")
     if tune.get("gradient_record", False) and tune["fp16"]:
         _fail("tune.params.fp16", "gradient recording supports FP32/BF16 only")
+    if tune.get("lora_parameter_record", False) and not tune.get("gradient_record", False):
+        _fail("tune.params.lora_parameter_record", "LoRA parameter snapshots require gradient_record")
+    if tune.get("lora_parameter_record", False) and not tune.get("lora_enable", False):
+        _fail("tune.params.lora_parameter_record", "LoRA parameter snapshots require lora_enable")
 
 
 def _load_yaml(path):

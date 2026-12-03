@@ -1,6 +1,6 @@
 # Smoke 测试
 
-本目录管理训练、推理及辅助功能的快速验证代码、配置、少量固定样本和报告。当前已加入 LoRA A/B 梯度记录与 heatmap 绘制的 smoke 验证；报告和完整运行证据分别记录在仓库内及外部 results。
+本目录管理训练、推理及辅助功能的快速验证代码、配置、少量固定样本和报告。当前包含 LoRA A/B 梯度记录、首次更新后/训练结束参数快照、梯度与参数差值 heatmap 的 CPU smoke 验证；报告和完整运行证据分别记录在仓库内及外部 results。
 
 ## 目录结构
 
@@ -49,7 +49,12 @@ smoke/
 ~~~bash
 cd /home/linruikang/CL/CL-Methods/Qwen3-VL/LoRA-FT
 CUDA_VISIBLE_DEVICES='' PYTHONDONTWRITEBYTECODE=1 /home/linruikang/data/envs/Qwen3VL-LoRA-FT/bin/python smoke/scripts/test_gradient_visualization.py
+CUDA_VISIBLE_DEVICES='' PYTHONDONTWRITEBYTECODE=1 /home/linruikang/data/envs/Qwen3VL-HiDe-LLaVA/bin/python smoke/scripts/test_lora_parameter_difference.py
 ~~~
+
+参数差值测试覆盖同次 tune 的 step1/final 快照校验、原始 final − step1 计算、PEFT
+快照配置与正式 adapter 一致性、三种显示模式、网页同源索引及旧梯度差值/跨源输入拒绝。
+渲染和测试均为 CPU 操作，不启动训练。正式结果必须来自重新 tune 生成的同一份参数记录。
 
 真实模型短训练由 smoke/scripts/run_qwen_gradient_smoke.py 启动；它检查调用方在 CUDA_VISIBLE_DEVICES 中指定的两张卡 UUID，不会自动挑选设备。该 smoke 仅使用 4 条样本和 2 个 optimizer steps。独立绘图测试由 smoke/scripts/test_gradient_render.py 执行，参数为 --record <记录目录> --output <新输出目录>；依赖见 scripts/visualization/requirements.txt，不导入 torch 或使用 GPU。
 

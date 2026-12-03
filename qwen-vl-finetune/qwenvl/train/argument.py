@@ -53,6 +53,7 @@ class TrainingArguments(transformers.TrainingArguments):
     lora_random_ab: bool = field(default=True)
     lora_init_seed: int = field(default=42)
     gradient_record: bool = field(default=False)
+    lora_parameter_record: bool = field(default=False)
     gradient_record_root: str = field(default="/home/linruikang/data/results/CL-Methods/Qwen3-VL/LoRA-FT/visualization/gradient-records")
     gradient_heatmap_root: str = field(default="/home/linruikang/data/results/CL-Methods/Qwen3-VL/LoRA-FT/visualization/heatmaps")
     gradient_record_dir: Optional[str] = field(default=None)
