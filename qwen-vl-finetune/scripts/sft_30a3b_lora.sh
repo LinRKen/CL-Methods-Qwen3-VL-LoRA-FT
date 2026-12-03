@@ -47,9 +47,8 @@ args="
     --max_pixels 50176 \
     --min_pixels 784 \
     --eval_strategy "no" \
-    --save_strategy "steps" \
-    --save_steps 1000 \
-    --save_total_limit 1 \
+    --save_strategy "no" \
+    --save_only_model true \
     --learning_rate ${lr} \
     --weight_decay 0 \
     --warmup_ratio 0.03 \

@@ -54,9 +54,10 @@ tune:
     video_fps: 2
     base_interval: 2
     eval_strategy: "no"
-    save_strategy: epoch
+    save_strategy: "no"  # 只导出最终 adapter；不保存中间或 DeepSpeed checkpoint
+    save_only_model: true
     save_steps: 500
-    save_total_limit: 3
+    save_total_limit: 1  # save_strategy=no 时不生效，保留字段兼容旧配置
     report_to: wandb  # W&B compatibility API; logs are forwarded to SwanLab
     deepspeed: /home/linruikang/CL/CL-Methods/Qwen3-VL/LoRA-FT/qwen-vl-finetune/scripts/zero3.json
   run:
