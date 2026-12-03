@@ -34,7 +34,7 @@ from transformers.integrations import WandbCallback
 
 from qwenvl.train.swanlab_utils import configure_swanlab_monitoring
 from qwenvl.train.lora_save import (FINAL_ADAPTER_ONLY, require_compact_lora_saving,
-                                   save_final_lora_adapter)
+                                   final_lora_adapter_dir, save_final_lora_adapter)
 
 from trainer import replace_qwen2_vl_attention_class
 
@@ -128,8 +128,9 @@ def train(attn_implementation="flash_attention_2"):
     output = Path(training_args.output_dir)
     if any(output.glob("checkpoint-*")) or (output / "trainer_state.json").exists():
         raise ValueError("Refusing to reuse a training output; restore into a fresh output directory")
-    final_output = Path(training_args.final_adapter_dir or training_args.output_dir)
-    if training_args.final_adapter_dir and final_output.exists() and any(final_output.iterdir()):
+    final_output = (final_lora_adapter_dir(training_args) if training_args.lora_enable
+                    else Path(training_args.final_adapter_dir or training_args.output_dir))
+    if (training_args.lora_enable or training_args.final_adapter_dir) and final_output.exists() and any(final_output.iterdir()):
         raise ValueError("Final adapter directory must be empty or absent")
     os.makedirs(training_args.output_dir, exist_ok=True)
     set_seed(training_args.seed)

@@ -183,6 +183,8 @@ base、processor 和 annotation manifest 按冻结的 input_specs 自动生成�
 
 默认 `save_strategy: "no"`、`save_only_model: true`。`save_steps`/`save_total_limit` 仅保留兼容字段，在此模式下不生效。不会生成中间 checkpoint、trainer_state、optimizer、scheduler、RNG/scaler 状态或 DeepSpeed 分片。LoRA 入口在模型加载前拒绝中间保存配置。最终导出绕过 Trainer/Accelerate 的整模型 state_dict 与 DeepSpeed checkpoint fallback，逐个 gather 语言模型 A/B，由全局 rank 0 写标准 PEFT safetensors；不保存冻结的 LLM/视觉参数。保留必要配置、tokenizer 和 processor。
 
+独立 LoRA CLI 未指定 final_adapter_dir 时，最终权重默认写入 <output_dir>/adapter/，与 output_dir 下的监控日志隔离；显式 final_adapter_dir 仍优先，非空导出目录在训练前拒绝。pipeline 的既有 adapter 路径不变。
+
 摘要记录 `checkpoint_save_policy: final_adapter_only`、`can_resume_training_state: false` 及张量数/元素数/dtype。执行器核对 safetensors 头中的 A/B 名称、形状、rank、配对、字节范围和摘要，拒绝夹带冻结权重或恢复文件；只登记 adapter、training-summary。历史产物不自动清理。
 
 可视化分支的完整梯度、首个 effective batch 缓存与同次 tune 的 step1/final FP32 A/B 快照是独立实验记录，继续保留。step1 为首次成功 optimizer 更新之后，final 为同次 task 完成之后，不属于 DeepSpeed 恢复 checkpoint。

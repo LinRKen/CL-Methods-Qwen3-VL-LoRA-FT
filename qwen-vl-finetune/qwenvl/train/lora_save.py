@@ -7,6 +7,11 @@ from pathlib import Path
 FINAL_ADAPTER_ONLY = "final_adapter_only"
 
 
+def final_lora_adapter_dir(args):
+    """Keep a standalone entry's monitoring logs outside its PEFT directory."""
+    return Path(args.final_adapter_dir) if args.final_adapter_dir else Path(args.output_dir) / "adapter"
+
+
 def require_compact_lora_saving(args):
     """Reject incompatible writes before model loading or training starts."""
     strategy = getattr(args.save_strategy, "value", args.save_strategy)
