@@ -14,7 +14,7 @@ final 快照逐张量、逐配置核对。网页要求梯度与参数绘图具�
 
 - test_gradient_visualization.py：14/14；包含配置到训练 CLI 的新开关绑定。
 - test_lora_parameter_difference.py：7/7；覆盖参数快照与 PEFT 键名/配置、三种色标、
-  原始 final − step1、来源/步数/哈希篡改拒绝、正式 adapter 权重和配置不一致拒绝。
+  原始 final − step1、来源/步数/哈希篡改拒绝、正式 adapter FP32/BF16 权重一致性和配置不一致拒绝。
 - gradient_toy_worker.py：CPU 原生 Trainer，两步、accumulation=2、dropout=.2、
   额外 unused/zero 矩阵。step1 与独立一步普通 Trainer 精确相同，final 与训练模型
   精确相同；记录开关前后最终权重精确相等，RNG/模型与训练状态恢复核验通过。
@@ -50,3 +50,9 @@ CSP 等问题已分别修正源码或临时测试夹具后复测；不把失败�
 路径未在 GPU 上重跑，CPU 证据不替代该验证。现有六任务旧实验缺少 step1 参数快照，
 不能据此生成真实参数差值；必须重新 tune 并保留同次 step1/final。未复用新旧权重、
 重启公网服务、修改 main 或推送。预存 cpython-311 缓存保留，本任务 cpython-38 缓存清理。
+
+## 最后兼容性复核
+
+CPU 复现发现 NumPy 不能直接读取 BF16 safetensors。最终 adapter 核对改用 CPU
+PyTorch 读取后转为 FP32 比较，单独绘图的路径仍不导入 torch；新增 BF16 adapter
+一致和不一致两类回归，并复跑参数差值回归。该修正仅影响训练产物核对。

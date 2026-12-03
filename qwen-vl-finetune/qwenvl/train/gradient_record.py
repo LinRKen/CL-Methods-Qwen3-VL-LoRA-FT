@@ -175,13 +175,15 @@ def _validate_saved_adapter_matches(snapshot_data, adapter_directory):
     if not weight_path.is_file() or not config_path.is_file():
         raise ValueError("Expected a complete PEFT adapter in " + str(directory))
     final_entries = stage_maps["final"]
-    with safe_open(str(paths["final"]), framework="np") as recorded, safe_open(str(weight_path), framework="np") as saved:
+    with safe_open(str(paths["final"]), framework="np") as recorded, safe_open(str(weight_path), framework="pt", device="cpu") as saved:
         expected = {entry["tensor_key"] for entry in final_entries.values()}
         if set(saved.keys()) != expected:
             raise ValueError("Saved adapter tensor inventory differs from final snapshot")
         for name, entry in final_entries.items():
             first = recorded.get_tensor(entry["tensor_key"])
-            second = saved.get_tensor(entry["tensor_key"])
+            # NumPy does not support BF16. Convert the saved adapter on CPU;
+            # FP32 snapshots preserve these model values exactly.
+            second = saved.get_tensor(entry["tensor_key"]).float().numpy()
             if first.shape != second.shape or not np.array_equal(first, second):
                 raise ValueError("Saved adapter differs from final LoRA snapshot: " + name)
     snapshot_config = snapshots["stages"]["final"].get("adapter_config")
