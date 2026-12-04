@@ -52,6 +52,7 @@ def load_catalog(root, parameter_root=None, *, view="comparison"):
     if view not in ("comparison", "parameter-difference"):
         raise ValueError("Unsupported gallery view: " + str(view))
     root = Path(root).resolve(strict=True)
+    image_namespace = '/{}/{}'.format(quote(root.parent.name, safe=''), quote(root.name, safe=''))
     tasks, plots, images, manifests = [], [], {}, {}
     supported = {item['id'] for item in NORMALIZATIONS}
     folders = sorted(root.glob('tune-*'), key=lambda p: (TASK_ORDER.index(p.name[5:]) if p.name[5:] in TASK_ORDER else 99, p.name))
@@ -87,15 +88,13 @@ def load_catalog(root, parameter_root=None, *, view="comparison"):
                 if path.parent.resolve() not in image.parents or not image.is_file() or image.stat().st_size == 0:
                     raise ValueError('Missing, empty or escaping image: {}'.format(image))
                 prefix = '/images/parameters' if view == 'parameter-difference' else '/images'
-                url = '{}/{}/{}/{}'.format(prefix, quote(task, safe=''), quote(mode, safe=''), quote(filename, safe=''))
+                url = '{}{}/{}/{}/{}'.format(prefix, image_namespace, quote(task, safe=''), quote(mode, safe=''), quote(filename, safe=''))
                 if url in images:
                     raise ValueError('Duplicate image route: ' + url)
                 images[url] = image
                 variants[mode] = dict(variant, url=url)
             primary_mode = next(item['id'] for item in NORMALIZATIONS if item['id'] in variants)
             primary = variants[primary_mode]
-            legacy_prefix = '/images/parameters' if view == 'parameter-difference' else '/images'
-            images[legacy_prefix + '/{}/{}'.format(task, entry['file'])] = (path.parent / entry['file']).resolve(strict=True)
             layer_match = re.search(r'language_model\.layers\.(\d+)\.', parameter)
             module_match = re.search(r'self_attn\.([^.]+)\.', parameter)
             factor_match = re.search(r'\.lora_([AB])\.', parameter)
